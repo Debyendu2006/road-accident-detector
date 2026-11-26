@@ -51,6 +51,7 @@ jobs:
               "android.permission.ACCESS_FINE_LOCATION",
               "android.permission.ACCESS_COARSE_LOCATION",
               "android.permission.CALL_PHONE",
+              "android.permission.SEND_SMS",
               "android.permission.VIBRATE",
               "android.permission.WAKE_LOCK"
             ];
@@ -60,8 +61,15 @@ jobs:
               .join("\n");
             if (additions) {
               xml = xml.replace("<application", additions + "\n    <application");
-              fs.writeFileSync(manifestPath, xml, "utf8");
             }
+            xml = xml.replace(/android:allowBackup="true"/g, "android:allowBackup=\"false\"");
+            if (!xml.includes("android:allowBackup=")) {
+              xml = xml.replace("<application", "<application android:allowBackup=\"false\"");
+            }
+            if (!xml.includes("android:usesCleartextTraffic=")) {
+              xml = xml.replace("<application", "<application android:usesCleartextTraffic=\"false\"");
+            }
+            fs.writeFileSync(manifestPath, xml, "utf8");
           '
           npx cap sync android
 

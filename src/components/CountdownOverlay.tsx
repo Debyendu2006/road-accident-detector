@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
   Copy,
   ExternalLink,
   Hospital,
@@ -26,6 +27,9 @@ import {
   buildSmsHref,
   buildWhatsAppFallbackHref,
 } from '../utils/crashEngine';
+import { sanitizePhoneNumber } from '../utils/security';
+
+const COUNTDOWN_SECONDS = 12;
 
 interface CountdownOverlayProps {
   triggerLabel: string;
@@ -41,6 +45,8 @@ interface CountdownOverlayProps {
   onOpenHospitals: () => void;
 }
 
+type SequenceStepState = 'pending' | 'running' | 'done' | 'needs-tap';
+
 export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   triggerLabel,
   initialDispatched = false,
@@ -54,14 +60,27 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   onAlertDispatched,
   onOpenHospitals,
 }) => {
-  const [secondsLeft, setSecondsLeft] = useState(initialDispatched ? 0 : 30);
+  const [secondsLeft, setSecondsLeft] = useState(initialDispatched ? 0 : COUNTDOWN_SECONDS);
   const [dispatched, setDispatched] = useState(initialDispatched);
   const [muted, setMuted] = useState(false);
   const [copiedSms, setCopiedSms] = useState(false);
   const [allowReal112, setAllowReal112] = useState(false);
-  const [autoDialOnExpiry, setAutoDialOnExpiry] = useState(false);
-  const [autoDialAttempted, setAutoDialAttempted] = useState(false);
   const [retryCount, setRetryCount] = useState(0);
+
+  const [sequenceStatus, setSequenceStatus] = useState<{
+    gpsPacket: SequenceStepState;
+    smsLaunch: SequenceStepState;
+    voiceCall: SequenceStepState;
+    hospitalReady: SequenceStepState;
+  }>({
+    gpsPacket: 'pending',
+    smsLaunch: 'pending',
+    voiceCall: 'pending',
+    hospitalReady: 'pending',
+  });
+
+  const smsLinkRef = useRef<HTMLAnchorElement | null>(null);
+  const sequenceStartedRef = useRef(false);
 
   const smsText = buildEmergencySmsText({
     profile: medicalProfile,
@@ -71,15 +90,85 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   });
   const smsHref = buildSmsHref(contacts, smsText);
   const whatsappHref = buildWhatsAppFallbackHref(contacts, smsText);
-  const activeRecipients = contacts.filter((c) => c.smsEnabled);
+  const activeRecipients = contacts.filter((c) => c.smsEnabled && sanitizePhoneNumber(c.phone).length > 0);
   const primaryContact =
-    contacts.find((c) => c.isPrimary) ?? activeRecipients[0] ?? null;
+    contacts.find((c) => c.isPrimary && sanitizePhoneNumber(c.phone).length > 0) ??
+    activeRecipients[0] ??
+    null;
 
-  const indiaFallbackNumbers = customNumbers.filter((n) => n.worksWithoutRecharge);
+  const primaryPhoneSafe = primaryContact ? sanitizePhoneNumber(primaryContact.phone) : '';
+  const indiaFallbackNumbers = customNumbers.filter(
+    (n) => n.worksWithoutRecharge && sanitizePhoneNumber(n.number).length > 0
+  );
+
+  // Sequential automated emergency workflow
+  const runSequentialEmergencyTasks = useCallback(async () => {
+    if (sequenceStartedRef.current) return;
+    sequenceStartedRef.current = true;
+
+    // Step 1: Lock GPS + copy SOS Medical/Location packet to clipboard automatically
+    setSequenceStatus({
+      gpsPacket: 'running',
+      smsLaunch: 'pending',
+      voiceCall: 'pending',
+      hospitalReady: 'pending',
+    });
+
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(smsText);
+        setCopiedSms(true);
+      }
+    } catch {
+      // Clipboard may require focus on some browsers
+    }
+
+    setSequenceStatus((prev) => ({
+      ...prev,
+      gpsPacket: 'done',
+      smsLaunch: 'running',
+    }));
+
+    // Step 2: Automatically trigger SMS intent with assigned contacts + location link
+    await new Promise((r) => window.setTimeout(r, 350));
+    let smsLaunched = false;
+    try {
+      if (smsLinkRef.current) {
+        smsLinkRef.current.click();
+        smsLaunched = true;
+      }
+    } catch {
+      smsLaunched = false;
+    }
+
+    setSequenceStatus((prev) => ({
+      ...prev,
+      smsLaunch: smsLaunched ? 'needs-tap' : 'needs-tap',
+      voiceCall: 'running',
+    }));
+
+    // Step 3: Automatically escalate voice call if emergency dialing is unlocked
+    await new Promise((r) => window.setTimeout(r, 650));
+    if (allowReal112) {
+      const target = primaryPhoneSafe || '112';
+      try {
+        window.location.href = `tel:${target}`;
+      } catch {
+        // Browser prevented automatic dialer jump
+      }
+    }
+
+    setSequenceStatus((prev) => ({
+      ...prev,
+      voiceCall: allowReal112 ? 'needs-tap' : 'needs-tap',
+      hospitalReady: 'done',
+    }));
+  }, [allowReal112, primaryPhoneSafe, smsText]);
 
   useEffect(() => {
     if (initialDispatched) {
       onAlertDispatched();
+      void runSequentialEmergencyTasks();
       return;
     }
     emergencyAlarm.start(muted);
@@ -94,16 +183,6 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     }
   }, [muted, dispatched]);
 
-  const triggerDialEscalation = () => {
-    const targetNumber = primaryContact?.phone || '112';
-    setAutoDialAttempted(true);
-    try {
-      window.location.href = `tel:${targetNumber}`;
-    } catch {
-      // Browser blocked programmatic tel: launch
-    }
-  };
-
   useEffect(() => {
     if (dispatched) {
       emergencyAlarm.stop();
@@ -113,9 +192,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     if (secondsLeft <= 0) {
       setDispatched(true);
       onAlertDispatched();
-      if (autoDialOnExpiry && allowReal112) {
-        triggerDialEscalation();
-      }
+      void runSequentialEmergencyTasks();
       return;
     }
 
@@ -124,15 +201,13 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     }, 1000);
 
     return () => window.clearTimeout(timer);
-  }, [secondsLeft, dispatched, onAlertDispatched, autoDialOnExpiry, allowReal112]);
+  }, [secondsLeft, dispatched, onAlertDispatched, runSequentialEmergencyTasks]);
 
   const handleDispatchNow = () => {
     setDispatched(true);
     emergencyAlarm.stop();
     onAlertDispatched();
-    if (autoDialOnExpiry && allowReal112) {
-      triggerDialEscalation();
-    }
+    void runSequentialEmergencyTasks();
   };
 
   const handleCopySms = async () => {
@@ -145,7 +220,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     }
   };
 
-  const progress = Math.max(0, (secondsLeft / 30) * 100);
+  const progress = Math.max(0, (secondsLeft / COUNTDOWN_SECONDS) * 100);
   const radius = 78;
   const circumference = 2 * Math.PI * radius;
   const dashOffset = circumference * (1 - progress / 100);
@@ -157,12 +232,17 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
       aria-label="Emergency Crash Countdown"
       className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md text-white flex items-center justify-center p-4 overflow-y-auto"
     >
+      {/* Hidden safe SMS intent anchor used by sequential auto-launch */}
+      <a ref={smsLinkRef} href={smsHref} className="hidden" aria-hidden="true" tabIndex={-1}>
+        SMS Intent
+      </a>
+
       <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl my-auto">
         {!dispatched ? (
           <div className="flex flex-col items-center text-center">
             <div className="w-full flex items-center justify-between gap-4">
               <span className="text-xs font-medium text-red-400">
-                {triggerLabel} · Alert Countdown Active
+                {triggerLabel} · 12s Alert Countdown Active
               </span>
               <button
                 type="button"
@@ -211,7 +291,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
             </h2>
             <p className="mt-2 text-sm text-slate-300 max-w-lg">
               {signals?.reason ||
-                'If you do not cancel before the timer finishes, your live Google Maps location and medical ID will be prepared for your emergency contacts.'}
+                'If you do not cancel within 12 seconds, RoadGuard SOS will sequentially lock your GPS location, launch your emergency SMS draft, and ready 112 calling.'}
             </p>
 
             {/* Primary Safe Cancel CTA (Thumb-friendly) */}
@@ -242,7 +322,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
             <div className="flex items-start justify-between gap-4">
               <div>
                 <div className="text-xs font-medium text-red-400">
-                  {triggerLabel} · Emergency Actions Ready
+                  {triggerLabel} · Sequential Emergency Pipeline
                 </div>
                 <h2 className="mt-1 text-2xl font-bold tracking-tight text-white">
                   SOS Location &amp; Medical Payload Prepared
@@ -256,6 +336,58 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
               >
                 <X className="w-5 h-5" />
               </button>
+            </div>
+
+            {/* Sequential Automated Task Tracker */}
+            <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-2">
+              <div className="text-xs font-semibold text-slate-300 mb-2">
+                Automated Sequential Execution
+              </div>
+              {[
+                {
+                  label: '1. Lock live GPS coordinates, medical ID & copy alert text',
+                  state: sequenceStatus.gpsPacket,
+                  detail: 'Completed automatically',
+                },
+                {
+                  label: `2. Launch SMS location packet to ${activeRecipients.length} saved contact(s)`,
+                  state: sequenceStatus.smsLaunch,
+                  detail: 'SMS composer opened — tap Send (browser security requires 1 tap)',
+                },
+                {
+                  label: `3. Voice Call escalation (${primaryContact?.name || 'Primary'} / 112 fallback)`,
+                  state: sequenceStatus.voiceCall,
+                  detail: allowReal112
+                    ? 'Dialer launched — tap Call (silent auto-dial requires native .apk)'
+                    : 'Unlock Dialer below or tap Call directly',
+                },
+                {
+                  label: '4. Nearest hospitals & turn-by-turn ER directions',
+                  state: sequenceStatus.hospitalReady,
+                  detail: 'Ready',
+                },
+              ].map((step) => (
+                <div
+                  key={step.label}
+                  className="flex items-start justify-between gap-3 py-1.5 border-b last:border-b-0 border-slate-800/80 text-xs"
+                >
+                  <div className="flex items-start gap-2">
+                    <CheckCircle2
+                      className={`w-4 h-4 mt-0.5 shrink-0 ${
+                        step.state === 'done'
+                          ? 'text-emerald-400'
+                          : step.state === 'needs-tap'
+                          ? 'text-amber-400'
+                          : 'text-slate-500'
+                      }`}
+                    />
+                    <div>
+                      <div className="font-medium text-slate-100">{step.label}</div>
+                      <div className="text-[11px] text-slate-400">{step.detail}</div>
+                    </div>
+                  </div>
+                </div>
+              ))}
             </div>
 
             {!isOnline && (
@@ -304,7 +436,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
                   className="min-h-[44px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2"
                 >
                   <MessageSquare className="w-4 h-4" />
-                  1. Send SMS ({activeRecipients.length})
+                  Send SMS ({activeRecipients.length})
                 </a>
 
                 {whatsappHref && (
@@ -315,13 +447,13 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-2"
                   >
                     <ExternalLink className="w-4 h-4" />
-                    2. WhatsApp Fallback
+                    WhatsApp Fallback
                   </a>
                 )}
 
-                {primaryContact && (
+                {primaryContact && primaryPhoneSafe && (
                   <a
-                    href={`tel:${primaryContact.phone}`}
+                    href={`tel:${primaryPhoneSafe}`}
                     className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold inline-flex items-center gap-2"
                   >
                     <PhoneCall className="w-4 h-4" />
@@ -373,11 +505,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      const next = !allowReal112;
-                      setAllowReal112(next);
-                      setAutoDialOnExpiry(next);
-                    }}
+                    onClick={() => setAllowReal112((v) => !v)}
                     className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-300 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
                   >
                     {allowReal112 ? 'Lock Test Mode' : 'Unlock Emergency Dial'}
@@ -385,25 +513,22 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
                 </div>
               </div>
 
-              {autoDialAttempted && (
-                <div className="text-xs text-emerald-300">
-                  Dialer requested for {primaryContact?.phone || '112'}. If that failed due to no SIM recharge, tap 112 below.
-                </div>
-              )}
-
               <div className="flex flex-wrap items-center gap-2">
                 {allowReal112 ? (
                   <>
-                    {indiaFallbackNumbers.map((item) => (
-                      <a
-                        key={item.id}
-                        href={`tel:${item.number}`}
-                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
-                      >
-                        <PhoneCall className="w-3.5 h-3.5" />
-                        {item.number} · {item.label.split(' ')[0]}
-                      </a>
-                    ))}
+                    {indiaFallbackNumbers.map((item) => {
+                      const safeNum = sanitizePhoneNumber(item.number);
+                      return (
+                        <a
+                          key={item.id}
+                          href={`tel:${safeNum}`}
+                          className="min-h-[42px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                        >
+                          <PhoneCall className="w-3.5 h-3.5" />
+                          {safeNum} · {item.label.split(' ')[0]}
+                        </a>
+                      );
+                    })}
                   </>
                 ) : (
                   <span className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold inline-flex items-center gap-1.5">
@@ -414,7 +539,7 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
               </div>
 
               <p className="text-[11px] text-slate-500">
-                Note: Web browsers require one tap to initiate phone calls; silent background <code className="font-mono">ACTION_CALL</code> with automatic zero-balance fallback to <code className="font-mono">112</code> runs in the native Android Kotlin build (see Build Guide).
+                Why browsers show the dialer/SMS app: Chrome and Safari forbid any website from placing silent calls or sending silent SMS so malicious sites cannot abuse your phone. Silent background <code className="font-mono">ACTION_CALL</code> and <code className="font-mono">SEND_SMS</code> require the native Android <code className="font-mono">.apk</code> build (plus an SMS API relay for Play Store apps).
               </p>
             </div>
           </div>

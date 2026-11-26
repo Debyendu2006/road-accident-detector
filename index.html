@@ -6,15 +6,18 @@
     <title>RoadGuard SOS — Crash Detection & Emergency Response</title>
     <meta
       name="description"
-      content="Automated crash detection, 30-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders."
+      content="Automated crash detection, 12-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders."
     />
     <meta property="og:title" content="RoadGuard SOS — Crash Detection & Emergency Response" />
     <meta
       property="og:description"
-      content="Automated crash detection, 30-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders."
+      content="Automated crash detection, 12-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders."
     />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
+    <meta http-equiv="X-Content-Type-Options" content="nosniff" />
+    <meta http-equiv="Content-Security-Policy" content="object-src 'none'; base-uri 'self';" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
     <meta name="theme-color" content="#0F172A" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -28,8 +31,15 @@
       href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap"
       rel="stylesheet"
     />
+    <script>
+      try {
+        var t = localStorage.getItem('roadguard_theme_v1');
+        var d = t === 'dark' || (!t && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        if (d) document.documentElement.classList.add('dark');
+      } catch (e) {}
+    </script>
   </head>
-  <body class="bg-slate-50 text-slate-900 antialiased selection:bg-red-100 selection:text-red-900">
+  <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 antialiased selection:bg-red-100 selection:text-red-900 dark:selection:bg-red-900/50 dark:selection:text-red-100">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

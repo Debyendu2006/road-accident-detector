@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BookOpen, Hospital, PhoneCall, Shield, Users, WifiOff } from 'lucide-react';
+import { BookOpen, Hospital, Moon, PhoneCall, Shield, Sun, Users, WifiOff } from 'lucide-react';
 import {
   AlertLogEntry,
   AppTab,
@@ -9,6 +9,7 @@ import {
   EmergencyContact,
   GeoLocationState,
   MedicalProfile,
+  ThemePreference,
   VehicleMode,
 } from './types/safety';
 import {
@@ -17,11 +18,13 @@ import {
   loadContacts,
   loadCustomNumbers,
   loadMedicalProfile,
+  loadThemePreference,
   saveAlertLogs,
   saveBuildChecklist,
   saveContacts,
   saveCustomNumbers,
   saveMedicalProfile,
+  saveThemePreference,
 } from './utils/storage';
 import { DriveMonitorView } from './components/DriveMonitorView';
 import { HospitalMapView } from './components/HospitalMapView';
@@ -41,6 +44,7 @@ const INITIAL_ACQUIRING_LOCATION: GeoLocationState = {
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<AppTab>('monitor');
+  const [theme, setTheme] = useState<ThemePreference>(() => loadThemePreference());
   const [drivingMode, setDrivingMode] = useState(true);
   const [vehicleMode, setVehicleMode] = useState<VehicleMode>('car');
 
@@ -138,13 +142,27 @@ export default function App() {
           typeof pos.coords.speed === 'number' && pos.coords.speed >= 0
             ? Math.round(pos.coords.speed * 3.6)
             : 0;
-        setLocation({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracyMeters: Math.round(pos.coords.accuracy),
-          speedKmh,
-          source: 'gps',
-          label: 'Live Device GPS',
+        const nextLat = pos.coords.latitude;
+        const nextLng = pos.coords.longitude;
+        const nextAccuracy = Math.round(pos.coords.accuracy);
+
+        setLocation((prev) => {
+          const movedEnough =
+            prev.source !== 'gps' ||
+            Math.abs(prev.lat - nextLat) > 0.0001 ||
+            Math.abs(prev.lng - nextLng) > 0.0001 ||
+            prev.speedKmh !== speedKmh;
+          if (!movedEnough) {
+            return prev;
+          }
+          return {
+            lat: nextLat,
+            lng: nextLng,
+            accuracyMeters: nextAccuracy,
+            speedKmh,
+            source: 'gps',
+            label: 'Live Device GPS',
+          };
         });
         setGpsLoading(false);
         setGpsError(null);
@@ -152,7 +170,7 @@ export default function App() {
       () => {
         // Keep last valid GPS position if watch drops transiently
       },
-      { enableHighAccuracy: true, maximumAge: 3000, timeout: 12000 }
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 12000 }
     );
   }, []);
 
@@ -165,6 +183,16 @@ export default function App() {
       }
     };
   }, [startLiveGpsWatch]);
+
+  useEffect(() => {
+    const isDark = theme === 'dark';
+    document.documentElement.classList.toggle('dark', isDark);
+    saveThemePreference(theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', isDark ? '#020617' : '#0F172A');
+    }
+  }, [theme]);
 
   useEffect(() => {
     const handleQuotaExceeded = () => setGmpQuotaExceeded(true);
@@ -213,6 +241,17 @@ export default function App() {
     }
     startLiveGpsWatch();
   }, [liveGpsActive, startLiveGpsWatch]);
+
+  const handleSelectPresetLocation = useCallback((nextLoc: GeoLocationState) => {
+    if (gpsWatchIdRef.current !== null && 'geolocation' in navigator) {
+      navigator.geolocation.clearWatch(gpsWatchIdRef.current);
+      gpsWatchIdRef.current = null;
+    }
+    setLiveGpsActive(false);
+    setGpsLoading(false);
+    setGpsError(null);
+    setLocation(nextLoc);
+  }, []);
 
   const handleSaveContacts = (next: EmergencyContact[]) => {
     setContacts(next);
@@ -287,7 +326,7 @@ export default function App() {
       appendLog({
         triggerType: countdownState.triggerType,
         outcome: 'Cancelled by User',
-        summary: 'User tapped "I\'m OK" during 30-second countdown.',
+        summary: 'User tapped "I\'m OK" during 12-second countdown.',
         coordinates: { lat: location.lat, lng: location.lng },
       });
     }
@@ -311,17 +350,17 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">
+    <div className="min-h-screen flex flex-col bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors">
       {/* Tier 2 Google Maps Demo Quota Notice */}
       {gmpQuotaExceeded && (
-        <div className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
+        <div className="bg-amber-50 dark:bg-amber-950/80 border-b border-amber-200 dark:border-amber-800 text-amber-900 dark:text-amber-100 px-4 py-2.5 text-xs md:text-sm text-center sticky top-0 z-50 shadow-sm">
           <span>
             Google Maps Platform quota reached. If you are the app owner, visit{' '}
             <a
               href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
               target="_blank"
               rel="noopener noreferrer"
-              className="underline font-semibold text-amber-950 hover:text-amber-800"
+              className="underline font-semibold text-amber-950 dark:text-amber-200 hover:text-amber-800"
             >
               maps developer site
             </a>{' '}
@@ -331,12 +370,12 @@ export default function App() {
       )}
 
       {/* 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4 sm:gap-8">
           <button
             type="button"
             onClick={() => setActiveTab('monitor')}
-            className="font-display text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
+            className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0 cursor-pointer"
           >
             RoadGuard SOS
           </button>
@@ -351,8 +390,8 @@ export default function App() {
                   onClick={() => setActiveTab(item.id)}
                   className={`py-1 transition-colors whitespace-nowrap shrink-0 border-b-2 cursor-pointer ${
                     active
-                      ? 'text-slate-900 border-red-600 font-semibold'
-                      : 'text-slate-600 border-transparent hover:text-slate-900'
+                      ? 'text-slate-900 dark:text-white border-red-600 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400 border-transparent hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {item.label}
@@ -361,7 +400,16 @@ export default function App() {
             })}
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              title={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 inline-flex items-center justify-center transition-colors cursor-pointer"
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={handleManualSos}
@@ -378,9 +426,9 @@ export default function App() {
       {!isOnline && (
         <div
           role="status"
-          className="bg-amber-50 border-b border-amber-200 text-amber-950 px-4 py-2 text-xs font-medium flex items-center justify-center gap-2"
+          className="bg-amber-50 dark:bg-amber-950/70 border-b border-amber-200 dark:border-amber-800 text-amber-950 dark:text-amber-100 px-4 py-2 text-xs font-medium flex items-center justify-center gap-2"
         >
-          <WifiOff className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+          <WifiOff className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
           <span>
             Offline Mode — Cached SOS tools, SMS composer, and India 112/108 dialing remain ready.
           </span>
@@ -403,6 +451,7 @@ export default function App() {
               gpsLoading={gpsLoading}
               gpsError={gpsError}
               alertLogs={alertLogs}
+              isDark={theme === 'dark'}
               onCrashDetected={handleCrashDetected}
               onFalseAlarmFiltered={handleFalseAlarmFiltered}
               onManualSos={handleManualSos}
@@ -414,7 +463,7 @@ export default function App() {
         {activeTab === 'hospitals' && (
           <HospitalMapView
             location={location}
-            onSelectPresetLocation={setLocation}
+            onSelectPresetLocation={handleSelectPresetLocation}
             onRequestLiveGps={startLiveGpsWatch}
             gpsLoading={gpsLoading}
           />
@@ -438,10 +487,10 @@ export default function App() {
       </main>
 
       {/* Desktop Footer Disclaimer */}
-      <footer className="hidden md:block border-t border-slate-200 bg-white py-4 px-6">
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500">
+      <footer className="hidden md:block border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 py-4 px-6">
+        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <span>
-            RoadGuard SOS · Interactive safety companion &amp; prototype. Does not replace built-in Pixel/iPhone crash detection or official 112 emergency services.
+            RoadGuard SOS · Interactive Android safety companion &amp; prototype. Does not replace built-in Android crash detection or official 112 emergency services.
           </span>
           <span>
             Never test with real crashes or auto-dial 112 during testing.
@@ -452,7 +501,7 @@ export default function App() {
       {/* Mobile Bottom Tab Bar */}
       <nav
         aria-label="Mobile Navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-4 h-14"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-4 h-14"
       >
         {navItems.map((item) => {
           const active = activeTab === item.id;
@@ -462,7 +511,7 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
-                active ? 'text-red-600 font-semibold' : 'text-slate-600'
+                active ? 'text-red-600 dark:text-red-400 font-semibold' : 'text-slate-600 dark:text-slate-400'
               }`}
             >
               {item.icon}

@@ -12,23 +12,17 @@ interface BeforeInstallPromptEvent extends Event {
 export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
   const [isAndroid, setIsAndroid] = useState(false);
 
   useEffect(() => {
     const checkInstalled = () => {
       const standaloneMatch = window.matchMedia('(display-mode: standalone)').matches;
-      const iosStandalone = (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
-      setIsInstalled(standaloneMatch || iosStandalone);
+      setIsInstalled(standaloneMatch);
     };
 
     checkInstalled();
 
-    const ua = navigator.userAgent;
-    const isIOSDevice =
-      /iPad|iPhone|iPod/.test(ua) && !(window as Window & { MSStream?: unknown }).MSStream;
-    setIsIOS(isIOSDevice);
-    setIsAndroid(/Android/i.test(ua));
+    setIsAndroid(/Android/i.test(navigator.userAgent));
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
@@ -63,7 +57,6 @@ export function usePWAInstall() {
   return {
     canNativeInstall: Boolean(deferredPrompt),
     isInstalled,
-    isIOS,
     isAndroid,
     triggerInstall,
   };

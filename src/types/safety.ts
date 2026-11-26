@@ -1,5 +1,7 @@
 export type AppTab = 'monitor' | 'hospitals' | 'contacts' | 'guide';
 
+export type ThemePreference = 'light' | 'dark';
+
 export type VehicleMode = 'car' | 'bike';
 
 export interface EmergencyContact {

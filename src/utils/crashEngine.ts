@@ -5,6 +5,7 @@ import {
   SensorSample,
   VehicleMode,
 } from '../types/safety';
+import { buildSafeGoogleMapsPointUrl, sanitizePhoneNumber, sanitizePlainText } from './security';
 
 export const CRASH_THRESHOLDS = {
   carImpactG: 4.0,
@@ -143,19 +144,22 @@ export function buildEmergencySmsText(params: {
   triggerLabel: string;
 }): string {
   const { profile, lat, lng, triggerLabel } = params;
-  const name = profile.fullName.trim() || 'Driver';
-  const mapsUrl = `https://maps.google.com/?q=${lat.toFixed(6)},${lng.toFixed(6)}`;
+  const name = sanitizePlainText(profile.fullName, 80) || 'Driver';
+  const mapsUrl = buildSafeGoogleMapsPointUrl(lat, lng);
   const blood = profile.bloodGroup !== 'Unknown' ? `Blood Group: ${profile.bloodGroup}` : 'Blood Group: Not specified';
-  const allergyText = profile.allergies.trim() ? ` | Allergies: ${profile.allergies.trim()}` : '';
-  const notesText = profile.emergencyNotes.trim() ? ` | Notes: ${profile.emergencyNotes.trim()}` : '';
+  const allergyClean = sanitizePlainText(profile.allergies, 120);
+  const notesClean = sanitizePlainText(profile.emergencyNotes, 200);
+  const allergyText = allergyClean ? ` | Allergies: ${allergyClean}` : '';
+  const notesText = notesClean ? ` | Notes: ${notesClean}` : '';
 
-  return `EMERGENCY SOS (${triggerLabel}): ${name} needs urgent help. Live location: ${mapsUrl} | ${blood}${allergyText}${notesText}`;
+  return `EMERGENCY SOS (${sanitizePlainText(triggerLabel, 40)}): ${name} needs urgent help. Live location: ${mapsUrl} | ${blood}${allergyText}${notesText}`;
 }
 
 export function buildSmsHref(contacts: EmergencyContact[], bodyText: string): string {
   const recipients = contacts
-    .filter((c) => c.smsEnabled && c.phone.trim().length > 0)
-    .map((c) => c.phone.trim())
+    .filter((c) => c.smsEnabled)
+    .map((c) => sanitizePhoneNumber(c.phone))
+    .filter((p) => p.length > 0)
     .join(',');
   const encodedBody = encodeURIComponent(bodyText);
   return recipients ? `sms:${recipients}?body=${encodedBody}` : `sms:?body=${encodedBody}`;
@@ -166,10 +170,10 @@ export function buildWhatsAppFallbackHref(
   bodyText: string
 ): string | null {
   const primary =
-    contacts.find((c) => c.isPrimary && c.phone.trim().length > 0) ??
-    contacts.find((c) => c.smsEnabled && c.phone.trim().length > 0);
+    contacts.find((c) => c.isPrimary && sanitizePhoneNumber(c.phone).length > 0) ??
+    contacts.find((c) => c.smsEnabled && sanitizePhoneNumber(c.phone).length > 0);
   if (!primary) return null;
-  const digits = primary.phone.replace(/\D/g, '');
+  const digits = sanitizePhoneNumber(primary.phone).replace(/\D/g, '');
   if (!digits) return null;
   return `https://wa.me/${digits}?text=${encodeURIComponent(bodyText)}`;
 }

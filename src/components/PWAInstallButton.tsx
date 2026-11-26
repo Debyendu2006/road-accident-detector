@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Download, MoreVertical, Share, Smartphone, X } from 'lucide-react';
+import { Download, MoreVertical, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
@@ -7,7 +7,7 @@ interface PWAInstallButtonProps {
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenApkGuide }) => {
-  const { canNativeInstall, isInstalled, isIOS, triggerInstall } = usePWAInstall();
+  const { canNativeInstall, isInstalled, triggerInstall } = usePWAInstall();
   const [showGuideModal, setShowGuideModal] = useState(false);
 
   if (isInstalled) {
@@ -71,13 +71,13 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenApkGui
           aria-modal="true"
           aria-labelledby="pwa-install-guide-title"
         >
-          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 p-6 shadow-xl">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 shadow-xl">
             <div className="flex items-start justify-between gap-4 mb-4">
               <div>
-                <h2 id="pwa-install-guide-title" className="text-lg font-bold text-slate-900">
-                  {isIOS ? 'Install on iPhone / iPad' : 'Install on Android Phone'}
+                <h2 id="pwa-install-guide-title" className="text-lg font-bold text-slate-900 dark:text-white">
+                  Install on Android Phone
                 </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                   Runs full-screen with real device GPS, accelerometer, alarm, and SMS/112 dialing.
                 </p>
               </div>
@@ -85,61 +85,39 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenApkGui
                 type="button"
                 onClick={() => setShowGuideModal(false)}
                 aria-label="Close install instructions"
-                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl text-slate-500 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {isIOS ? (
-              <ol className="space-y-3 text-sm text-slate-700">
-                <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold bg-slate-100 text-slate-900 rounded-md px-2 py-0.5 mt-0.5">
-                    1
-                  </span>
-                  <span>
-                    Open this app URL in <strong>Safari</strong>, then tap the{' '}
-                    <Share className="inline w-4 h-4 text-slate-900 mx-0.5" /> <strong>Share</strong> button.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold bg-slate-100 text-slate-900 rounded-md px-2 py-0.5 mt-0.5">
-                    2
-                  </span>
-                  <span>
-                    Scroll down and tap <strong>Add to Home Screen</strong>, then confirm <strong>Add</strong>.
-                  </span>
-                </li>
-              </ol>
-            ) : (
-              <ol className="space-y-3 text-sm text-slate-700">
-                <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold bg-slate-100 text-slate-900 rounded-md px-2 py-0.5 mt-0.5">
-                    1
-                  </span>
-                  <span>
-                    Open the shared app URL directly in <strong>Chrome for Android</strong> (not inside a preview frame).
-                  </span>
-                </li>
-                <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold bg-slate-100 text-slate-900 rounded-md px-2 py-0.5 mt-0.5">
-                    2
-                  </span>
-                  <span>
-                    Tap Chrome&apos;s <MoreVertical className="inline w-4 h-4 text-slate-900" /> menu in the top-right corner and choose{' '}
-                    <strong>Install app</strong> or <strong>Add to Home screen</strong>.
-                  </span>
-                </li>
-                <li className="flex items-start gap-2.5">
-                  <span className="font-mono text-xs font-bold bg-slate-100 text-slate-900 rounded-md px-2 py-0.5 mt-0.5">
-                    3
-                  </span>
-                  <span>
-                    To generate a standalone <strong>.apk</strong> file instead, open the <strong>Build Guide</strong> tab for the included GitHub Actions Capacitor APK workflow.
-                  </span>
-                </li>
-              </ol>
-            )}
+            <ol className="space-y-3 text-sm text-slate-700 dark:text-slate-300">
+              <li className="flex items-start gap-2.5">
+                <span className="font-mono text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white rounded-md px-2 py-0.5 mt-0.5">
+                  1
+                </span>
+                <span>
+                  Open the shared app URL directly in <strong>Chrome for Android</strong> (not inside a preview frame).
+                </span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="font-mono text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white rounded-md px-2 py-0.5 mt-0.5">
+                  2
+                </span>
+                <span>
+                  Tap Chrome&apos;s <MoreVertical className="inline w-4 h-4 text-slate-900 dark:text-white" /> menu in the top-right corner and choose{' '}
+                  <strong>Install app</strong> or <strong>Add to Home screen</strong>.
+                </span>
+              </li>
+              <li className="flex items-start gap-2.5">
+                <span className="font-mono text-xs font-bold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white rounded-md px-2 py-0.5 mt-0.5">
+                  3
+                </span>
+                <span>
+                  To generate a standalone <strong>.apk</strong> file instead, open the <strong>Build Guide</strong> tab for the included GitHub Actions Capacitor APK workflow.
+                </span>
+              </li>
+            </ol>
 
             <div className="mt-6 flex items-center justify-end gap-2">
               {onOpenApkGuide && (
@@ -149,7 +127,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenApkGui
                     setShowGuideModal(false);
                     onOpenApkGuide();
                   }}
-                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer"
+                  className="min-h-[44px] px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer"
                 >
                   View APK Build Guide
                 </button>
@@ -157,7 +135,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({ onOpenApkGui
               <button
                 type="button"
                 onClick={() => setShowGuideModal(false)}
-                className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer"
+                className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-semibold cursor-pointer"
               >
                 Got it
               </button>

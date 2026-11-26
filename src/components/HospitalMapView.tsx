@@ -4,8 +4,6 @@ import {
   AdvancedMarker,
   InfoWindow,
   Map as GoogleMap,
-  MapCameraChangedEvent,
-  MapCameraProps,
   Pin,
   useMap,
   useMapsLibrary,
@@ -20,6 +18,11 @@ import {
   Route as RouteIcon,
 } from 'lucide-react';
 import { GeoLocationState } from '../types/safety';
+import {
+  buildSafeGoogleMapsDirectionsUrl,
+  sanitizePhoneNumber,
+  sanitizeSafeHttpUrl,
+} from '../utils/security';
 
 interface HospitalMapViewProps {
   location: GeoLocationState;
@@ -87,30 +90,74 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
   const [loadingPlaces, setLoadingPlaces] = useState(false);
   const [placesError, setPlacesError] = useState<string | null>(null);
 
-  // Controlled camera state with onCameraChanged so dragging, panning, and zooming work freely
-  const [cameraProps, setCameraProps] = useState<MapCameraProps>({
-    center: { lat: location.lat, lng: location.lng },
-    zoom: 13,
+  // Stabilized search anchor so tiny GPS jitter doesn't re-trigger Places searches or blink the list
+  const [searchAnchor, setSearchAnchor] = useState<{
+    lat: number;
+    lng: number;
+    source: GeoLocationState['source'];
+    label: string;
+  }>({
+    lat: location.lat,
+    lng: location.lng,
+    source: location.source,
+    label: location.label,
   });
+  const searchAnchorRef = useRef(searchAnchor);
 
-  // Sync camera center only when the active search coordinates actually change
+  // Imperative camera pan request counter so uncontrolled <GoogleMap> never flickers on re-renders
+  const [panRequest, setPanRequest] = useState<{
+    center: { lat: number; lng: number };
+    zoom?: number;
+    nonce: number;
+  } | null>(null);
+
+  const initialCenterRef = useRef({ lat: location.lat, lng: location.lng });
+
   useEffect(() => {
-    setCameraProps((prev) => ({
-      ...prev,
+    const prev = searchAnchorRef.current;
+    const distKm = computeHaversineKm(prev, location);
+    const sourceOrLabelChanged =
+      prev.source !== location.source ||
+      (location.source === 'fallback' && prev.label !== location.label);
+
+    if (!sourceOrLabelChanged && distKm < 0.25) {
+      return;
+    }
+
+    const nextAnchor = {
+      lat: location.lat,
+      lng: location.lng,
+      source: location.source,
+      label: location.label,
+    };
+    searchAnchorRef.current = nextAnchor;
+    setSearchAnchor(nextAnchor);
+    setPanRequest({
       center: { lat: location.lat, lng: location.lng },
-    }));
-  }, [location.lat, location.lng]);
+      zoom: 13,
+      nonce: Date.now(),
+    });
+  }, [location]);
 
-  const handleCameraChange = useCallback((ev: MapCameraChangedEvent) => {
-    setCameraProps(ev.detail);
-  }, []);
-
-  const recenterOnUser = () => {
-    setCameraProps({
+  const recenterOnUser = useCallback(() => {
+    setPanRequest({
       center: { lat: location.lat, lng: location.lng },
       zoom: 14,
+      nonce: Date.now(),
     });
-  };
+  }, [location.lat, location.lng]);
+
+  const handleSelectHospital = useCallback((hospital: HospitalPlaceItem) => {
+    setSelectedHospitalId(hospital.id);
+    setPanRequest({
+      center: hospital.location,
+      nonce: Date.now(),
+    });
+  }, []);
+
+  const handleCloseInfoWindow = useCallback(() => {
+    setSelectedHospitalId(null);
+  }, []);
 
   const selectedHospital = useMemo(
     () => hospitals.find((h) => h.id === selectedHospitalId) ?? null,
@@ -119,11 +166,11 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
 
   if (!MAPS_API_KEY) {
     return (
-      <div className="bg-white border border-slate-200 rounded-2xl p-8 text-center space-y-3">
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-8 text-center space-y-3">
         <AlertCircle className="w-8 h-8 text-amber-600 mx-auto" />
-        <h2 className="text-lg font-bold text-slate-900">Google Maps API Key Not Loaded</h2>
-        <p className="text-sm text-slate-600 max-w-lg mx-auto">
-          Configure <code className="font-mono text-xs bg-slate-100 px-1.5 py-0.5 rounded">VITE_GOOGLE_MAPS_API_KEY</code> or restart the dev server after Google Maps provisioning to search nearby hospitals.
+        <h2 className="text-lg font-bold text-slate-900 dark:text-white">Google Maps API Key Not Loaded</h2>
+        <p className="text-sm text-slate-600 dark:text-slate-300 max-w-lg mx-auto">
+          Configure <code className="font-mono text-xs bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 rounded">VITE_GOOGLE_MAPS_API_KEY</code> or restart the dev server after Google Maps provisioning to search nearby hospitals.
         </p>
       </div>
     );
@@ -133,12 +180,12 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
     <APIProvider apiKey={MAPS_API_KEY} language="en" region="IN">
       <div className="space-y-6">
         {/* Top Toolbar */}
-        <section className="bg-white border border-slate-200 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
               <span>Google Maps &amp; Places API (New)</span>
               <span aria-hidden="true">·</span>
-              <span className="font-medium text-slate-700">
+              <span className="font-medium text-slate-700 dark:text-slate-200">
                 {location.source === 'gps' ? 'Live GPS Location' : location.label}
               </span>
               <span aria-hidden="true">·</span>
@@ -146,7 +193,7 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                 {location.lat.toFixed(4)}, {location.lng.toFixed(4)}
               </span>
             </div>
-            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
               Nearby Emergency Hospitals
             </h1>
           </div>
@@ -156,7 +203,7 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
               type="button"
               onClick={onRequestLiveGps}
               disabled={gpsLoading}
-              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+              className="min-h-[42px] px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
               <LocateFixed className="w-3.5 h-3.5" />
               {gpsLoading ? 'Locating GPS…' : 'Use My Real GPS'}
@@ -165,19 +212,19 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
             <button
               type="button"
               onClick={recenterOnUser}
-              className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 whitespace-nowrap cursor-pointer"
+              className="min-h-[42px] px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap cursor-pointer"
             >
               Recenter Map
             </button>
 
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               <button
                 type="button"
                 onClick={() => setRadiusMeters(5000)}
                 className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                   radiusMeters === 5000
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 5 km
@@ -187,15 +234,15 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                 onClick={() => setRadiusMeters(10000)}
                 className={`min-h-[34px] px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                   radiusMeters === 10000
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                 }`}
               >
                 10 km
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
               {CITY_PRESETS.map((city) => (
                 <button
                   key={city.label}
@@ -212,8 +259,8 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                   }
                   className={`min-h-[34px] px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap cursor-pointer ${
                     location.label.startsWith(city.label)
-                      ? 'bg-white text-slate-900 shadow-sm'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-white dark:bg-slate-950 text-slate-900 dark:text-white shadow-sm'
+                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
                   }`}
                 >
                   {city.label}
@@ -226,11 +273,11 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
         {/* Map + Ranked List Split */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Interactive Google Map */}
-          <div className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl overflow-hidden flex flex-col">
+          <div className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden flex flex-col">
             <div className="relative w-full h-[420px] lg:h-[560px]">
               <GoogleMap
-                {...cameraProps}
-                onCameraChanged={handleCameraChange}
+                defaultCenter={initialCenterRef.current}
+                defaultZoom={13}
                 mapId="DEMO_MAP_ID"
                 gestureHandling="greedy"
                 internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
@@ -238,9 +285,12 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                 onClick={() => setSelectedHospitalId(null)}
               >
                 <HospitalPlacesController
-                  center={{ lat: location.lat, lng: location.lng }}
+                  searchLat={searchAnchor.lat}
+                  searchLng={searchAnchor.lng}
+                  routeOrigin={searchAnchor}
                   radiusMeters={radiusMeters}
                   selectedHospital={selectedHospital}
+                  panRequest={panRequest}
                   onResults={setHospitals}
                   onSelectHospitalId={setSelectedHospitalId}
                   onLoadingChange={setLoadingPlaces}
@@ -262,14 +312,8 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                     key={hospital.id}
                     hospital={hospital}
                     selected={hospital.id === selectedHospitalId}
-                    onSelect={() => {
-                      setSelectedHospitalId(hospital.id);
-                      setCameraProps((prev) => ({
-                        ...prev,
-                        center: hospital.location,
-                      }));
-                    }}
-                    onClose={() => setSelectedHospitalId(null)}
+                    onSelect={handleSelectHospital}
+                    onClose={handleCloseInfoWindow}
                   />
                 ))}
               </GoogleMap>
@@ -286,8 +330,11 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                 </div>
                 <a
                   href={
-                    selectedHospital.googleMapsUri ||
-                    `https://www.google.com/maps/dir/?api=1&destination=${selectedHospital.location.lat},${selectedHospital.location.lng}`
+                    sanitizeSafeHttpUrl(selectedHospital.googleMapsUri) ||
+                    buildSafeGoogleMapsDirectionsUrl(
+                      selectedHospital.location.lat,
+                      selectedHospital.location.lng
+                    )
                   }
                   target="_blank"
                   rel="noopener noreferrer"
@@ -301,72 +348,72 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
           </div>
 
           {/* Ranked Hospital List */}
-          <aside className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-5 flex flex-col justify-between gap-4">
+          <aside className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between gap-4">
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <h2 className="text-base font-bold text-slate-900">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
                   Nearest Medical Facilities
                 </h2>
-                <span className="text-xs font-mono tabular-nums text-slate-500">
-                  {hospitals.length} found
+                <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                  {loadingPlaces ? 'Searching…' : `${hospitals.length} found`}
                 </span>
               </div>
 
               {placesError && (
-                <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-xs text-amber-900 dark:text-amber-200">
                   {placesError}
                 </div>
               )}
 
-              {loadingPlaces ? (
+              {loadingPlaces && hospitals.length === 0 ? (
                 <div className="space-y-3">
                   {[1, 2, 3, 4].map((i) => (
                     <div
                       key={i}
-                      className="h-20 rounded-xl bg-slate-100 animate-pulse border border-slate-200"
+                      className="h-20 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                     />
                   ))}
                 </div>
               ) : hospitals.length === 0 ? (
-                <div className="p-6 text-center border border-dashed border-slate-200 rounded-xl text-sm text-slate-500">
+                <div className="p-6 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-xl text-sm text-slate-500 dark:text-slate-400">
                   No hospitals returned within {(radiusMeters / 1000).toFixed(0)} km. Try expanding to 10 km or choosing another city preset.
                 </div>
               ) : (
-                <div className="divide-y divide-slate-100 max-h-[460px] overflow-y-auto pr-1">
+                <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-[460px] overflow-y-auto pr-1">
                   {hospitals.map((hospital) => {
                     const isSelected = hospital.id === selectedHospitalId;
+                    const safePhone = hospital.phone ? sanitizePhoneNumber(hospital.phone) : '';
+                    const safeDirUrl =
+                      sanitizeSafeHttpUrl(hospital.googleMapsUri) ||
+                      buildSafeGoogleMapsDirectionsUrl(hospital.location.lat, hospital.location.lng);
                     return (
                       <div
                         key={hospital.id}
                         className={`py-3.5 px-3 rounded-xl transition-colors ${
-                          isSelected ? 'bg-red-50' : 'hover:bg-slate-50'
+                          isSelected
+                            ? 'bg-red-50 dark:bg-red-950/40'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
                         }`}
                       >
                         <button
                           type="button"
-                          onClick={() => {
-                            setSelectedHospitalId(hospital.id);
-                            setCameraProps((prev) => ({
-                              ...prev,
-                              center: hospital.location,
-                            }));
-                          }}
+                          onClick={() => handleSelectHospital(hospital)}
                           className="w-full text-left cursor-pointer"
                         >
                           <div className="flex items-start justify-between gap-2">
-                            <span className="text-sm font-semibold text-slate-900">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-white">
                               {hospital.name}
                             </span>
-                            <span className="font-mono text-xs font-semibold tabular-nums text-red-700 shrink-0">
+                            <span className="font-mono text-xs font-semibold tabular-nums text-red-700 dark:text-red-400 shrink-0">
                               {hospital.distanceKm.toFixed(1)} km
                             </span>
                           </div>
-                          <div className="mt-1 text-xs text-slate-600 line-clamp-2">
+                          <div className="mt-1 text-xs text-slate-600 dark:text-slate-300 line-clamp-2">
                             {hospital.address}
                           </div>
-                          <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-500">
+                          <div className="mt-1.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
                             {hospital.openNow !== null && (
-                              <span className={hospital.openNow ? 'text-emerald-700 font-medium' : 'text-slate-500'}>
+                              <span className={hospital.openNow ? 'text-emerald-700 dark:text-emerald-400 font-medium' : 'text-slate-500 dark:text-slate-400'}>
                                 {hospital.openNow ? 'Open now' : 'Closed'}
                               </span>
                             )}
@@ -382,23 +429,20 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
                         </button>
 
                         <div className="mt-2.5 flex flex-wrap items-center gap-2">
-                          {hospital.phone && (
+                          {safePhone && (
                             <a
-                              href={`tel:${hospital.phone}`}
-                              className="min-h-[36px] px-3 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-xs font-medium text-slate-800 inline-flex items-center gap-1.5"
+                              href={`tel:${safePhone}`}
+                              className="min-h-[36px] px-3 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-medium text-slate-800 dark:text-slate-200 inline-flex items-center gap-1.5"
                             >
-                              <PhoneCall className="w-3.5 h-3.5 text-red-600" />
+                              <PhoneCall className="w-3.5 h-3.5 text-red-600 dark:text-red-400" />
                               {hospital.phone}
                             </a>
                           )}
                           <a
-                            href={
-                              hospital.googleMapsUri ||
-                              `https://www.google.com/maps/dir/?api=1&destination=${hospital.location.lat},${hospital.location.lng}`
-                            }
+                            href={safeDirUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="min-h-[36px] px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                            className="min-h-[36px] px-3 py-1 rounded-lg bg-slate-900 dark:bg-slate-100 hover:bg-slate-800 dark:hover:bg-white text-white dark:text-slate-900 text-xs font-medium inline-flex items-center gap-1.5"
                           >
                             <Navigation className="w-3.5 h-3.5" />
                             Directions
@@ -411,7 +455,7 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
               )}
             </div>
 
-            <div className="pt-3 border-t border-slate-100 text-xs text-slate-500 leading-relaxed">
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
               Hospital listings come live from Google Places. Apps cannot directly alert hospital ERs without formal partnerships—call 112 or the hospital directly in emergencies.
             </div>
           </aside>
@@ -422,9 +466,12 @@ export const HospitalMapView: React.FC<HospitalMapViewProps> = ({
 };
 
 interface ControllerProps {
-  center: { lat: number; lng: number };
+  searchLat: number;
+  searchLng: number;
+  routeOrigin: { lat: number; lng: number };
   radiusMeters: number;
   selectedHospital: HospitalPlaceItem | null;
+  panRequest: { center: { lat: number; lng: number }; zoom?: number; nonce: number } | null;
   onResults: (items: HospitalPlaceItem[]) => void;
   onSelectHospitalId: (id: string | null) => void;
   onLoadingChange: (loading: boolean) => void;
@@ -433,9 +480,12 @@ interface ControllerProps {
 }
 
 const HospitalPlacesController: React.FC<ControllerProps> = ({
-  center,
+  searchLat,
+  searchLng,
+  routeOrigin,
   radiusMeters,
   selectedHospital,
+  panRequest,
   onResults,
   onSelectHospitalId,
   onLoadingChange,
@@ -452,11 +502,21 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
     polylinesRef.current = [];
   }, []);
 
+  // Move map camera imperatively only on explicit pan requests
+  useEffect(() => {
+    if (!map || !panRequest) return;
+    map.panTo(panRequest.center);
+    if (typeof panRequest.zoom === 'number') {
+      map.setZoom(panRequest.zoom);
+    }
+  }, [map, panRequest]);
+
   // Nearby hospital search using Places API (New)
   useEffect(() => {
     if (!placesLib) return;
 
     let cancelled = false;
+    const center = { lat: searchLat, lng: searchLng };
     onLoadingChange(true);
     onError(null);
     onSelectHospitalId(null);
@@ -513,7 +573,6 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
         onError('Unable to load nearby hospitals right now. Please check your network or API quota.');
-        onResults([]);
       } finally {
         if (!cancelled) onLoadingChange(false);
       }
@@ -524,7 +583,7 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [placesLib, center.lat, center.lng, radiusMeters, onResults, onSelectHospitalId, onLoadingChange, onError]);
+  }, [placesLib, searchLat, searchLng, radiusMeters, onResults, onSelectHospitalId, onLoadingChange, onError]);
 
   // Compute driving route to selected hospital using Routes API
   useEffect(() => {
@@ -538,7 +597,7 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
     const computeDriveRoute = async () => {
       try {
         const res = await routesLib.Route.computeRoutes({
-          origin: center,
+          origin: { lat: routeOrigin.lat, lng: routeOrigin.lng },
           destination: selectedHospital.location,
           travelMode: 'DRIVING',
           fields: ['path', 'distanceMeters', 'durationMillis', 'localizedValues'],
@@ -558,7 +617,9 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
         created.forEach((line) => line.setMap(map));
         polylinesRef.current = created;
 
-        const distKm = firstRoute.distanceMeters ? (firstRoute.distanceMeters / 1000).toFixed(1) + ' km' : `${selectedHospital.distanceKm.toFixed(1)} km`;
+        const distKm = firstRoute.distanceMeters
+          ? (firstRoute.distanceMeters / 1000).toFixed(1) + ' km'
+          : `${selectedHospital.distanceKm.toFixed(1)} km`;
         const durMin = firstRoute.durationMillis
           ? `${Math.max(1, Math.round(firstRoute.durationMillis / 60000))} min`
           : 'Est. route';
@@ -580,7 +641,7 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
       cancelled = true;
       clearPolylines();
     };
-  }, [routesLib, map, center.lat, center.lng, selectedHospital, clearPolylines, onRouteSummary]);
+  }, [routesLib, map, routeOrigin.lat, routeOrigin.lng, selectedHospital, clearPolylines, onRouteSummary]);
 
   return null;
 };
@@ -588,11 +649,11 @@ const HospitalPlacesController: React.FC<ControllerProps> = ({
 interface HospitalMarkerProps {
   hospital: HospitalPlaceItem;
   selected: boolean;
-  onSelect: () => void;
+  onSelect: (hospital: HospitalPlaceItem) => void;
   onClose: () => void;
 }
 
-const HospitalMarker: React.FC<HospitalMarkerProps> = ({
+const HospitalMarker: React.FC<HospitalMarkerProps> = React.memo(({
   hospital,
   selected,
   onSelect,
@@ -606,7 +667,7 @@ const HospitalMarker: React.FC<HospitalMarkerProps> = ({
         ref={setMarkerRef}
         position={hospital.location}
         title={hospital.name}
-        onClick={onSelect}
+        onClick={() => onSelect(hospital)}
       >
         <Pin
           background={selected ? '#dc2626' : '#ffffff'}
@@ -633,4 +694,4 @@ const HospitalMarker: React.FC<HospitalMarkerProps> = ({
       )}
     </>
   );
-};
+});

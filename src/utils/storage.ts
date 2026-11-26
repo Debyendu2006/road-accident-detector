@@ -4,7 +4,9 @@ import {
   CustomEmergencyNumber,
   EmergencyContact,
   MedicalProfile,
+  ThemePreference,
 } from '../types/safety';
+import { sanitizePhoneNumber, sanitizePlainText } from './security';
 
 const KEYS = {
   contacts: 'roadguard_contacts_v1',
@@ -12,7 +14,20 @@ const KEYS = {
   medical: 'roadguard_medical_v1',
   logs: 'roadguard_alert_logs_v1',
   checklist: 'roadguard_build_checklist_v1',
+  theme: 'roadguard_theme_v1',
 };
+
+const VALID_BLOOD_GROUPS: ReadonlySet<MedicalProfile['bloodGroup']> = new Set([
+  'O+',
+  'O-',
+  'A+',
+  'A-',
+  'B+',
+  'B-',
+  'AB+',
+  'AB-',
+  'Unknown',
+]);
 
 export const DEFAULT_CONTACTS: EmergencyContact[] = [
   {
@@ -70,12 +85,50 @@ export const DEFAULT_MEDICAL_PROFILE: MedicalProfile = {
   emergencyNotes: 'Call primary contact first if unresponsive.',
 };
 
+export function loadThemePreference(): ThemePreference {
+  try {
+    const saved = localStorage.getItem(KEYS.theme);
+    if (saved === 'dark' || saved === 'light') return saved;
+    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
+      return 'dark';
+    }
+    return 'light';
+  } catch {
+    return 'light';
+  }
+}
+
+export function saveThemePreference(theme: ThemePreference): void {
+  try {
+    localStorage.setItem(KEYS.theme, theme);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export function loadContacts(): EmergencyContact[] {
   try {
     const raw = localStorage.getItem(KEYS.contacts);
     if (!raw) return DEFAULT_CONTACTS;
-    const parsed = JSON.parse(raw) as EmergencyContact[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_CONTACTS;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return DEFAULT_CONTACTS;
+    const sanitized: EmergencyContact[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Partial<EmergencyContact>;
+      const safeName = sanitizePlainText(obj.name, 80);
+      const safePhone = sanitizePhoneNumber(obj.phone);
+      if (!safeName || !safePhone) continue;
+      sanitized.push({
+        id: sanitizePlainText(obj.id, 64) || `contact-${sanitized.length + 1}`,
+        name: safeName,
+        relation: sanitizePlainText(obj.relation, 40) || 'Emergency Contact',
+        phone: sanitizePlainText(obj.phone, 24),
+        smsEnabled: Boolean(obj.smsEnabled),
+        isPrimary: Boolean(obj.isPrimary),
+      });
+    }
+    return sanitized.length > 0 ? sanitized : DEFAULT_CONTACTS;
   } catch {
     return DEFAULT_CONTACTS;
   }
@@ -83,7 +136,7 @@ export function loadContacts(): EmergencyContact[] {
 
 export function saveContacts(contacts: EmergencyContact[]): void {
   try {
-    localStorage.setItem(KEYS.contacts, JSON.stringify(contacts));
+    localStorage.setItem(KEYS.contacts, JSON.stringify(contacts.slice(0, 20)));
   } catch {
     // Ignore storage quota errors
   }
@@ -93,8 +146,23 @@ export function loadCustomNumbers(): CustomEmergencyNumber[] {
   try {
     const raw = localStorage.getItem(KEYS.customNumbers);
     if (!raw) return DEFAULT_CUSTOM_NUMBERS;
-    const parsed = JSON.parse(raw) as CustomEmergencyNumber[];
-    return Array.isArray(parsed) && parsed.length > 0 ? parsed : DEFAULT_CUSTOM_NUMBERS;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return DEFAULT_CUSTOM_NUMBERS;
+    const sanitized: CustomEmergencyNumber[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Partial<CustomEmergencyNumber>;
+      const safeLabel = sanitizePlainText(obj.label, 80);
+      const safeNum = sanitizePhoneNumber(obj.number);
+      if (!safeLabel || !safeNum) continue;
+      sanitized.push({
+        id: sanitizePlainText(obj.id, 64) || `num-${sanitized.length + 1}`,
+        label: safeLabel,
+        number: safeNum,
+        worksWithoutRecharge: Boolean(obj.worksWithoutRecharge),
+      });
+    }
+    return sanitized.length > 0 ? sanitized : DEFAULT_CUSTOM_NUMBERS;
   } catch {
     return DEFAULT_CUSTOM_NUMBERS;
   }
@@ -102,7 +170,7 @@ export function loadCustomNumbers(): CustomEmergencyNumber[] {
 
 export function saveCustomNumbers(numbers: CustomEmergencyNumber[]): void {
   try {
-    localStorage.setItem(KEYS.customNumbers, JSON.stringify(numbers));
+    localStorage.setItem(KEYS.customNumbers, JSON.stringify(numbers.slice(0, 20)));
   } catch {
     // Ignore
   }
@@ -112,7 +180,19 @@ export function loadMedicalProfile(): MedicalProfile {
   try {
     const raw = localStorage.getItem(KEYS.medical);
     if (!raw) return DEFAULT_MEDICAL_PROFILE;
-    return { ...DEFAULT_MEDICAL_PROFILE, ...(JSON.parse(raw) as Partial<MedicalProfile>) };
+    const obj = JSON.parse(raw) as Partial<MedicalProfile>;
+    if (!obj || typeof obj !== 'object') return DEFAULT_MEDICAL_PROFILE;
+    return {
+      fullName: sanitizePlainText(obj.fullName, 80) || DEFAULT_MEDICAL_PROFILE.fullName,
+      bloodGroup: VALID_BLOOD_GROUPS.has(obj.bloodGroup as MedicalProfile['bloodGroup'])
+        ? (obj.bloodGroup as MedicalProfile['bloodGroup'])
+        : DEFAULT_MEDICAL_PROFILE.bloodGroup,
+      allergies: sanitizePlainText(obj.allergies, 120),
+      medications: sanitizePlainText(obj.medications, 120),
+      conditions: sanitizePlainText(obj.conditions, 120),
+      organDonor: typeof obj.organDonor === 'boolean' ? obj.organDonor : DEFAULT_MEDICAL_PROFILE.organDonor,
+      emergencyNotes: sanitizePlainText(obj.emergencyNotes, 240),
+    };
   } catch {
     return DEFAULT_MEDICAL_PROFILE;
   }
@@ -130,8 +210,11 @@ export function loadAlertLogs(): AlertLogEntry[] {
   try {
     const raw = localStorage.getItem(KEYS.logs);
     if (!raw) return [];
-    const parsed = JSON.parse(raw) as AlertLogEntry[];
-    return Array.isArray(parsed) ? parsed : [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((item): item is AlertLogEntry => Boolean(item && typeof item === 'object'))
+      .slice(0, 25);
   } catch {
     return [];
   }
@@ -149,7 +232,9 @@ export function loadBuildChecklist(): BuildChecklistState {
   try {
     const raw = localStorage.getItem(KEYS.checklist);
     if (!raw) return {};
-    return JSON.parse(raw) as BuildChecklistState;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as BuildChecklistState;
   } catch {
     return {};
   }
