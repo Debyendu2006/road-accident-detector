@@ -1,0 +1,839 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  Bluetooth,
+  Car,
+  Compass,
+  Gauge,
+  Navigation,
+  PhoneCall,
+  Radio,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  Zap,
+} from 'lucide-react';
+import {
+  AlertLogEntry,
+  CrashDetectionSignals,
+  GeoLocationState,
+  SensorSample,
+  VehicleMode,
+} from '../types/safety';
+import {
+  CRASH_THRESHOLDS,
+  evaluateCrashSignals,
+  evaluateRollingSensorWindow,
+} from '../utils/crashEngine';
+
+interface DriveMonitorViewProps {
+  drivingMode: boolean;
+  onToggleDrivingMode: (enabled: boolean) => void;
+  vehicleMode: VehicleMode;
+  onChangeVehicleMode: (mode: VehicleMode) => void;
+  location: GeoLocationState;
+  liveGpsActive: boolean;
+  onToggleLiveGps: () => void;
+  gpsLoading: boolean;
+  gpsError: string | null;
+  alertLogs: AlertLogEntry[];
+  onCrashDetected: (signals: CrashDetectionSignals, triggerType: 'Crash Sensor' | 'Bike Fall') => void;
+  onFalseAlarmFiltered: (signals: CrashDetectionSignals) => void;
+  onManualSos: () => void;
+  onImmediateSos: () => void;
+}
+
+export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
+  drivingMode,
+  onToggleDrivingMode,
+  vehicleMode,
+  onChangeVehicleMode,
+  location,
+  liveGpsActive,
+  onToggleLiveGps,
+  gpsLoading,
+  gpsError,
+  alertLogs,
+  onCrashDetected,
+  onFalseAlarmFiltered,
+  onManualSos,
+  onImmediateSos,
+}) => {
+  const [carBluetoothConnected, setCarBluetoothConnected] = useState(true);
+  const [motionConfirmed, setMotionConfirmed] = useState(true);
+  const [livePhoneSensors, setLivePhoneSensors] = useState(false);
+  const [sensorPermissionNote, setSensorPermissionNote] = useState<string | null>(null);
+  const [holdProgress, setHoldProgress] = useState(0);
+
+  const [currentAccelG, setCurrentAccelG] = useState(1.0);
+  const [currentSpeedKmh, setCurrentSpeedKmh] = useState(location.speedKmh || 54);
+  const [currentRollDeg, setCurrentRollDeg] = useState(2);
+  const [lastEvaluation, setLastEvaluation] = useState<CrashDetectionSignals>(() =>
+    evaluateCrashSignals({
+      vehicleMode,
+      impactPeakG: 1.0,
+      preImpactSpeedKmh: 54,
+      postImpactSpeedKmh: 54,
+      rollAngleDeg: 2,
+      sustainedStillnessSec: 0,
+    })
+  );
+
+  const samplesRef = useRef<SensorSample[]>([]);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const simSpikeRef = useRef<{ accelG: number; speedKmh: number; rollDeg: number; framesLeft: number } | null>(null);
+  const lastHardwareEvalAtRef = useRef<number>(0);
+  const holdIntervalRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (location.source === 'gps') {
+      setCurrentSpeedKmh(location.speedKmh);
+    }
+  }, [location.source, location.speedKmh]);
+
+  const handleAutoConditionToggle = (type: 'bt' | 'motion', nextVal: boolean) => {
+    const nextBt = type === 'bt' ? nextVal : carBluetoothConnected;
+    const nextMotion = type === 'motion' ? nextVal : motionConfirmed;
+    if (type === 'bt') setCarBluetoothConnected(nextVal);
+    if (type === 'motion') setMotionConfirmed(nextVal);
+
+    if (nextBt && nextMotion && !drivingMode) {
+      onToggleDrivingMode(true);
+    } else if ((!nextBt || !nextMotion) && drivingMode) {
+      onToggleDrivingMode(false);
+    }
+  };
+
+  // Optional real device accelerometer listener (for mobile browsers)
+  const enableDeviceMotion = async () => {
+    setSensorPermissionNote(null);
+    try {
+      const DeviceMotionAny = DeviceMotionEvent as unknown as {
+        requestPermission?: () => Promise<'granted' | 'denied'>;
+      };
+      if (typeof DeviceMotionAny?.requestPermission === 'function') {
+        const result = await DeviceMotionAny.requestPermission();
+        if (result !== 'granted') {
+          setSensorPermissionNote('Motion sensor permission was denied by the browser.');
+          return;
+        }
+      }
+      if (!('DeviceMotionEvent' in window)) {
+        setSensorPermissionNote(
+          'DeviceMotion API is unavailable in this desktop browser. Use the Safe Bench Simulator below.'
+        );
+        return;
+      }
+      setLivePhoneSensors(true);
+      setSensorPermissionNote(
+        'Hardware accelerometer active (rolling 3s crash fusion enabled). Shake phone gently to test.'
+      );
+    } catch {
+      setSensorPermissionNote(
+        'Could not access hardware accelerometer; continuing with telemetry simulator.'
+      );
+    }
+  };
+
+  useEffect(() => {
+    if (!livePhoneSensors) return;
+
+    const handleMotion = (event: DeviceMotionEvent) => {
+      const acc = event.accelerationIncludingGravity;
+      if (!acc) return;
+      const x = acc.x ?? 0;
+      const y = acc.y ?? 0;
+      const z = acc.z ?? 9.81;
+      const totalMs2 = Math.sqrt(x * x + y * y + z * z);
+      const gForce = totalMs2 / 9.81;
+      setCurrentAccelG(Number(gForce.toFixed(2)));
+    };
+
+    const handleOrientation = (event: DeviceOrientationEvent) => {
+      if (typeof event.gamma === 'number') {
+        setCurrentRollDeg(Math.round(event.gamma));
+      }
+    };
+
+    window.addEventListener('devicemotion', handleMotion);
+    window.addEventListener('deviceorientation', handleOrientation);
+    return () => {
+      window.removeEventListener('devicemotion', handleMotion);
+      window.removeEventListener('deviceorientation', handleOrientation);
+    };
+  }, [livePhoneSensors]);
+
+  // 20Hz Sensor Telemetry, Rolling-Window Hardware Fusion & Waveform Renderer
+  useEffect(() => {
+    const tick = window.setInterval(() => {
+      const now = Date.now();
+      let accel = 1.0 + (Math.random() - 0.5) * 0.14;
+      let speed =
+        location.source === 'gps'
+          ? location.speedKmh
+          : drivingMode
+          ? 52 + Math.sin(now / 2600) * 8 + (Math.random() - 0.5) * 1.5
+          : 0;
+      let roll =
+        vehicleMode === 'bike' && drivingMode
+          ? Math.sin(now / 1800) * 11
+          : (Math.random() - 0.5) * 2;
+
+      if (simSpikeRef.current && simSpikeRef.current.framesLeft > 0) {
+        accel = simSpikeRef.current.accelG;
+        speed = simSpikeRef.current.speedKmh;
+        roll = simSpikeRef.current.rollDeg;
+        simSpikeRef.current.framesLeft -= 1;
+        if (simSpikeRef.current.framesLeft === 0) {
+          simSpikeRef.current = null;
+        }
+      } else if (livePhoneSensors) {
+        accel = currentAccelG;
+        roll = currentRollDeg;
+      }
+
+      if (!simSpikeRef.current && !livePhoneSensors) {
+        setCurrentAccelG(Number(accel.toFixed(2)));
+        setCurrentSpeedKmh(Math.max(0, Math.round(speed)));
+        setCurrentRollDeg(Math.round(roll));
+      }
+
+      const nextSamples = [
+        ...samplesRef.current.slice(-79),
+        { timestamp: now, accelG: accel, speedKmh: Math.max(0, speed), rollDeg: roll },
+      ];
+      samplesRef.current = nextSamples;
+
+      // Evaluate real rolling hardware window when hardware sensors are active
+      if (livePhoneSensors && drivingMode && now - lastHardwareEvalAtRef.current > 6000) {
+        const rollingEval = evaluateRollingSensorWindow(nextSamples, vehicleMode);
+        if (rollingEval) {
+          lastHardwareEvalAtRef.current = now;
+          setLastEvaluation(rollingEval);
+          if (rollingEval.confidenceLabel === 'Crash Confirmed') {
+            onCrashDetected(rollingEval, vehicleMode === 'bike' ? 'Bike Fall' : 'Crash Sensor');
+          } else if (rollingEval.confidenceLabel === 'Transient Jolt Filtered') {
+            onFalseAlarmFiltered(rollingEval);
+          }
+        }
+      }
+
+      // Render Canvas
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      if (
+        canvas.width !== Math.floor(rect.width * dpr) ||
+        canvas.height !== Math.floor(rect.height * dpr)
+      ) {
+        canvas.width = Math.floor(rect.width * dpr);
+        canvas.height = Math.floor(rect.height * dpr);
+      }
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      const w = rect.width;
+      const h = rect.height;
+
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.strokeStyle = '#e2e8f0';
+      ctx.lineWidth = 1;
+      for (let i = 1; i <= 3; i++) {
+        const y = (h / 4) * i;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+
+      const gMax = 8.0;
+      const thresholdG =
+        vehicleMode === 'bike' ? CRASH_THRESHOLDS.bikeImpactG : CRASH_THRESHOLDS.carImpactG;
+      const thresholdY = h - (thresholdG / gMax) * (h - 18) - 9;
+      ctx.save();
+      ctx.setLineDash([5, 5]);
+      ctx.strokeStyle = '#fca5a5';
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(0, thresholdY);
+      ctx.lineTo(w, thresholdY);
+      ctx.stroke();
+      ctx.restore();
+
+      if (nextSamples.length > 1) {
+        ctx.strokeStyle = '#64748b';
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        nextSamples.forEach((s, idx) => {
+          const x = (idx / 79) * w;
+          const y = h - (Math.min(s.speedKmh, 120) / 120) * (h - 18) - 9;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        ctx.strokeStyle = '#dc2626';
+        ctx.lineWidth = 2.25;
+        ctx.beginPath();
+        nextSamples.forEach((s, idx) => {
+          const x = (idx / 79) * w;
+          const y = h - (Math.min(s.accelG, gMax) / gMax) * (h - 18) - 9;
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
+
+      ctx.restore();
+    }, 55);
+
+    return () => window.clearInterval(tick);
+  }, [
+    drivingMode,
+    vehicleMode,
+    livePhoneSensors,
+    currentAccelG,
+    currentRollDeg,
+    location.source,
+    location.speedKmh,
+    onCrashDetected,
+    onFalseAlarmFiltered,
+  ]);
+
+  // Hold-to-Immediate-SOS interaction (1.5s hold skips countdown)
+  const startHoldSos = () => {
+    if (holdIntervalRef.current !== null) return;
+    const started = Date.now();
+    holdIntervalRef.current = window.setInterval(() => {
+      const elapsed = Date.now() - started;
+      const pct = Math.min(100, Math.round((elapsed / 1500) * 100));
+      setHoldProgress(pct);
+      if (pct >= 100) {
+        if (holdIntervalRef.current !== null) {
+          window.clearInterval(holdIntervalRef.current);
+          holdIntervalRef.current = null;
+        }
+        setHoldProgress(0);
+        onImmediateSos();
+      }
+    }, 30);
+  };
+
+  const cancelHoldSos = () => {
+    if (holdIntervalRef.current !== null) {
+      window.clearInterval(holdIntervalRef.current);
+      holdIntervalRef.current = null;
+    }
+    setHoldProgress(0);
+  };
+
+  // Safe Simulator Actions
+  const simulateCarCrash = () => {
+    if (!drivingMode) onToggleDrivingMode(true);
+    simSpikeRef.current = { accelG: 6.2, speedKmh: 0, rollDeg: 14, framesLeft: 18 };
+    setCurrentAccelG(6.2);
+    setCurrentSpeedKmh(0);
+    setCurrentRollDeg(14);
+
+    const signals = evaluateCrashSignals({
+      vehicleMode: 'car',
+      impactPeakG: 6.2,
+      preImpactSpeedKmh: 78,
+      postImpactSpeedKmh: 0,
+      rollAngleDeg: 14,
+      sustainedStillnessSec: 3,
+    });
+    setLastEvaluation(signals);
+    onCrashDetected(signals, 'Crash Sensor');
+  };
+
+  const simulateBikeFall = () => {
+    if (!drivingMode) onToggleDrivingMode(true);
+    onChangeVehicleMode('bike');
+    simSpikeRef.current = { accelG: 4.8, speedKmh: 0, rollDeg: 74, framesLeft: 18 };
+    setCurrentAccelG(4.8);
+    setCurrentSpeedKmh(0);
+    setCurrentRollDeg(74);
+
+    const signals = evaluateCrashSignals({
+      vehicleMode: 'bike',
+      impactPeakG: 4.8,
+      preImpactSpeedKmh: 56,
+      postImpactSpeedKmh: 0,
+      rollAngleDeg: 74,
+      sustainedStillnessSec: 3,
+    });
+    setLastEvaluation(signals);
+    onCrashDetected(signals, 'Bike Fall');
+  };
+
+  const simulateFalseAlarmBump = () => {
+    simSpikeRef.current = { accelG: 2.6, speedKmh: 46, rollDeg: 4, framesLeft: 8 };
+    setCurrentAccelG(2.6);
+    setCurrentSpeedKmh(46);
+    setCurrentRollDeg(4);
+
+    const signals = evaluateCrashSignals({
+      vehicleMode,
+      impactPeakG: 2.6,
+      preImpactSpeedKmh: 48,
+      postImpactSpeedKmh: 46,
+      rollAngleDeg: 4,
+      sustainedStillnessSec: 0,
+    });
+    setLastEvaluation(signals);
+    onFalseAlarmFiltered(signals);
+  };
+
+  const gLimit = vehicleMode === 'bike' ? CRASH_THRESHOLDS.bikeImpactG : CRASH_THRESHOLDS.carImpactG;
+
+  return (
+    <div className="space-y-6">
+      {/* Top Hero Strip: Driving Mode Status & Primary Emergency Control */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <section className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl p-6 flex flex-col justify-between gap-6">
+          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
+                <span>Crash Protection Engine</span>
+                <span aria-hidden="true">·</span>
+                <span>{vehicleMode === 'car' ? 'Four-Wheeler Profile' : 'Two-Wheeler Lean Profile'}</span>
+                <span aria-hidden="true">·</span>
+                <span className={drivingMode ? 'text-emerald-700 font-semibold' : 'text-slate-600'}>
+                  {drivingMode ? 'Armed & Monitoring' : 'Standby'}
+                </span>
+              </div>
+              <h1 className="mt-1.5 text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 text-balance">
+                Automated Driving &amp; Crash Detection
+              </h1>
+              <p className="mt-2 text-sm text-slate-600 max-w-2xl leading-relaxed">
+                Watches accelerometer impact spikes, GPS speed drops, and lean rotation. Confirmed crashes start a 30-second audible countdown before preparing location alerts.
+              </p>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => onToggleDrivingMode(!drivingMode)}
+              className={`min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer ${
+                drivingMode
+                  ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                  : 'bg-slate-900 text-white hover:bg-slate-800'
+              }`}
+            >
+              {drivingMode ? (
+                <>
+                  <ShieldCheck className="w-4 h-4" />
+                  Driving Mode On
+                </>
+              ) : (
+                <>
+                  <ShieldAlert className="w-4 h-4" />
+                  Start Driving Mode
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Vehicle Mode Segmented Switch + Auto-Start Triggers */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100">
+            <div>
+              <span className="block text-xs font-medium text-slate-500 mb-2">Vehicle Profile</span>
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => onChangeVehicleMode('car')}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-md text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                    vehicleMode === 'car'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Car className="w-3.5 h-3.5" />
+                  Car
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onChangeVehicleMode('bike')}
+                  className={`min-h-[38px] px-3 py-1.5 rounded-md text-xs font-semibold transition-colors flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer ${
+                    vehicleMode === 'bike'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Compass className="w-3.5 h-3.5" />
+                  Bike
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <span className="block text-xs font-medium text-slate-500 mb-2">Car Bluetooth Trigger</span>
+              <button
+                type="button"
+                onClick={() => handleAutoConditionToggle('bt', !carBluetoothConnected)}
+                className={`w-full min-h-[44px] px-3 py-2 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                  carBluetoothConnected
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <span className="flex items-center gap-2 truncate">
+                  <Bluetooth className="w-3.5 h-3.5 shrink-0" />
+                  {carBluetoothConnected ? 'Car Audio Paired' : 'Bluetooth Unpaired'}
+                </span>
+                <span className="font-mono text-[11px]">{carBluetoothConnected ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
+
+            <div>
+              <span className="block text-xs font-medium text-slate-500 mb-2">Motion Confirmation</span>
+              <button
+                type="button"
+                onClick={() => handleAutoConditionToggle('motion', !motionConfirmed)}
+                className={`w-full min-h-[44px] px-3 py-2 rounded-lg border text-xs font-medium flex items-center justify-between transition-colors cursor-pointer ${
+                  motionConfirmed
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                <span className="flex items-center gap-2 truncate">
+                  <Navigation className="w-3.5 h-3.5 shrink-0" />
+                  {motionConfirmed ? 'In-Vehicle Motion' : 'Stationary'}
+                </span>
+                <span className="font-mono text-[11px]">{motionConfirmed ? 'YES' : 'NO'}</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        {/* Stress-Proof Manual SOS Card */}
+        <section className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-6 flex flex-col justify-between gap-4">
+          <div>
+            <div className="flex items-center justify-between text-xs text-slate-500">
+              <span>{location.source === 'gps' ? 'Live GPS Fix' : 'Demo Coordinates'}</span>
+              <span className="font-mono tabular-nums">
+                {location.lat.toFixed(4)}, {location.lng.toFixed(4)}
+                {location.accuracyMeters !== null ? ` (±${location.accuracyMeters}m)` : ''}
+              </span>
+            </div>
+            <h2 className="mt-1.5 text-lg font-bold text-slate-900">Emergency SOS Activation</h2>
+            <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+              Tap for a 30-second countdown, or press and hold 1.5s to prepare SMS &amp; WhatsApp alerts immediately.
+            </p>
+          </div>
+
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={onManualSos}
+              className="w-full min-h-[56px] rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-display font-bold text-base tracking-tight transition-all flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
+            >
+              <PhoneCall className="w-5 h-5" />
+              Trigger SOS (30s)
+            </button>
+
+            <button
+              type="button"
+              onMouseDown={startHoldSos}
+              onMouseUp={cancelHoldSos}
+              onMouseLeave={cancelHoldSos}
+              onTouchStart={startHoldSos}
+              onTouchEnd={cancelHoldSos}
+              className="relative w-full min-h-[46px] rounded-xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-900 font-semibold text-xs overflow-hidden flex items-center justify-center gap-2 cursor-pointer select-none"
+            >
+              <div
+                className="absolute inset-y-0 left-0 bg-red-600/20 transition-none"
+                style={{ width: `${holdProgress}%` }}
+              />
+              <span className="relative z-10">
+                {holdProgress > 0
+                  ? `Hold for Immediate SOS (${holdProgress}%)`
+                  : 'Hold 1.5s for Immediate SOS (Skip Timer)'}
+              </span>
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+            <button
+              type="button"
+              onClick={onToggleLiveGps}
+              disabled={gpsLoading}
+              className="text-xs font-medium text-slate-700 hover:text-slate-900 underline underline-offset-4 cursor-pointer disabled:opacity-50"
+            >
+              {gpsLoading
+                ? 'Acquiring GPS…'
+                : liveGpsActive
+                ? 'Stop Live GPS Watch'
+                : 'Enable Live GPS Watch'}
+            </button>
+            <span className="text-xs text-slate-500 truncate max-w-[175px]">
+              {gpsError ? gpsError : location.label}
+            </span>
+          </div>
+        </section>
+      </div>
+
+      {/* Live Sensor Telemetry & Safe Testing Simulator */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        <section className="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6 flex flex-col justify-between gap-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-base font-bold text-slate-900">Live Sensor Stream (20 Hz)</h2>
+              <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500">
+                <span>Accelerometer (Crimson)</span>
+                <span aria-hidden="true">·</span>
+                <span>Speed (Slate)</span>
+                <span aria-hidden="true">·</span>
+                <span>Threshold {gLimit.toFixed(1)}g</span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={enableDeviceMotion}
+              className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 text-xs font-medium text-slate-700 flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              {livePhoneSensors ? 'Hardware Sensors Active' : 'Use Phone Accelerometer'}
+            </button>
+          </div>
+
+          {sensorPermissionNote && (
+            <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+              {sensorPermissionNote}
+            </p>
+          )}
+
+          {/* 4-column Numeric Telemetry Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+              <div className="text-xs text-slate-500 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-red-600" />
+                Impact Force
+              </div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900">
+                {currentAccelG.toFixed(2)} <span className="text-xs font-normal text-slate-500">g</span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+              <div className="text-xs text-slate-500 flex items-center gap-1.5">
+                <Gauge className="w-3.5 h-3.5 text-slate-600" />
+                GPS Speed
+              </div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900">
+                {currentSpeedKmh} <span className="text-xs font-normal text-slate-500">km/h</span>
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+              <div className="text-xs text-slate-500 flex items-center gap-1.5">
+                <Compass className="w-3.5 h-3.5 text-slate-600" />
+                Tilt / Roll
+              </div>
+              <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900">
+                {currentRollDeg}°
+              </div>
+            </div>
+
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-100">
+              <div className="text-xs text-slate-500 flex items-center gap-1.5">
+                <Radio className="w-3.5 h-3.5 text-emerald-600" />
+                Detector State
+              </div>
+              <div
+                className={`mt-1 text-sm font-semibold truncate ${
+                  lastEvaluation.confidenceLabel === 'Crash Confirmed'
+                    ? 'text-red-700'
+                    : lastEvaluation.confidenceLabel === 'Transient Jolt Filtered'
+                    ? 'text-amber-700'
+                    : 'text-emerald-700'
+                }`}
+              >
+                {lastEvaluation.confidenceLabel}
+              </div>
+            </div>
+          </div>
+
+          {/* Canvas Waveform */}
+          <div className="relative h-44 w-full bg-slate-50 border border-slate-200 rounded-xl overflow-hidden">
+            <canvas ref={canvasRef} className="w-full h-full block" />
+            <div className="absolute top-2.5 left-3 text-[11px] font-mono text-slate-500 pointer-events-none">
+              Crash Threshold: {gLimit.toFixed(1)}g
+            </div>
+          </div>
+
+          {/* 3-Signal Crash Fusion Evaluation */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
+            <div className="p-3 rounded-xl border border-slate-200 bg-white">
+              <div className="text-xs font-semibold text-slate-800">1. Impact Spike</div>
+              <div className="mt-1 text-xs text-slate-600">
+                Peak {lastEvaluation.impactPeakG.toFixed(1)}g (limit ≥ {gLimit.toFixed(1)}g)
+              </div>
+              <div className="mt-1.5 text-xs font-medium text-slate-900">
+                {lastEvaluation.impactDetected ? 'Triggered' : 'Below Threshold'}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl border border-slate-200 bg-white">
+              <div className="text-xs font-semibold text-slate-800">2. Sharp Speed Drop</div>
+              <div className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
+                {Math.round(lastEvaluation.preImpactSpeedKmh)} → {Math.round(lastEvaluation.postImpactSpeedKmh)} km/h
+              </div>
+              <div className="mt-1.5 text-xs font-medium text-slate-900">
+                {lastEvaluation.sharpSpeedDrop ? 'Deceleration Confirmed' : 'Speed Sustained'}
+              </div>
+            </div>
+
+            <div className="p-3 rounded-xl border border-slate-200 bg-white">
+              <div className="text-xs font-semibold text-slate-800">3. Tilt &amp; Stillness</div>
+              <div className="mt-1 text-xs text-slate-600 font-mono tabular-nums">
+                Roll {Math.round(Math.abs(lastEvaluation.rollAngleDeg))}°
+              </div>
+              <div className="mt-1.5 text-xs font-medium text-slate-900">
+                {lastEvaluation.rotationOrStillness ? 'Post-Impact Stationary' : 'Moving Normally'}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Safe Testing Mode Simulator + Android Background Notice */}
+        <section className="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6 flex flex-col justify-between gap-5">
+          <div>
+            <div className="text-xs font-medium text-slate-500">Safe Bench Testing Mode</div>
+            <h2 className="mt-1 text-base font-bold text-slate-900">Simulate Crashes &amp; False Alarms</h2>
+            <p className="mt-1 text-xs text-slate-600 leading-relaxed">
+              Test sensor logic safely without driving or real crashes. 112 auto-dialing remains disabled in test mode.
+            </p>
+
+            <div className="mt-4 space-y-2.5">
+              <button
+                type="button"
+                onClick={simulateCarCrash}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-900 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div>
+                  <div className="text-sm font-semibold">Simulate Car Impact (6.2g + Stop)</div>
+                  <div className="text-xs text-red-700">78 → 0 km/h sudden deceleration · Launches 30s countdown</div>
+                </div>
+                <Zap className="w-4 h-4 text-red-600 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={simulateBikeFall}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-red-50 hover:bg-red-100 border border-red-200 text-red-900 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div>
+                  <div className="text-sm font-semibold">Simulate Bike Fall (4.8g + 74° Roll)</div>
+                  <div className="text-xs text-red-700">Impact + lateral lean fall detection · Launches 30s countdown</div>
+                </div>
+                <AlertTriangle className="w-4 h-4 text-red-600 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={simulateFalseAlarmBump}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-950 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div>
+                  <div className="text-sm font-semibold">Test Speed Bump / Phone Drop (2.6g)</div>
+                  <div className="text-xs text-amber-800">Tests false-alarm filter without triggering SOS</div>
+                </div>
+                <ShieldCheck className="w-4 h-4 text-amber-700 shrink-0" />
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-slate-100">
+            <div className="text-xs font-semibold text-slate-800">Android Foreground Service Preview</div>
+            <p className="mt-1 text-xs text-slate-500">
+              Native Android builds require a persistent notification while monitoring in the background:
+            </p>
+            <div className="mt-2.5 p-3 rounded-xl bg-slate-900 text-slate-100 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold">RoadGuard Driving Protection</span>
+                <span className="text-slate-400 font-mono">
+                  {drivingMode ? 'Active' : 'Paused'}
+                </span>
+              </div>
+              <div className="mt-1 text-slate-300">
+                {drivingMode
+                  ? `Watching accelerometer, gyro & GPS (${vehicleMode === 'bike' ? 'Bike' : 'Car'} mode).`
+                  : 'Waiting for car Bluetooth or manual start.'}
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* Incident & Filter Log */}
+      <section className="bg-white border border-slate-200 rounded-2xl p-6">
+        <div className="flex items-center justify-between gap-4 mb-4">
+          <div>
+            <h2 className="text-base font-bold text-slate-900">Recent Sensor &amp; Alert Events</h2>
+            <p className="text-xs text-slate-500">Tracks triggered countdowns, cancelled false alarms, and filtered jolts.</p>
+          </div>
+          <span className="text-xs font-mono tabular-nums text-slate-500">
+            {alertLogs.length} {alertLogs.length === 1 ? 'event' : 'events'}
+          </span>
+        </div>
+
+        {alertLogs.length === 0 ? (
+          <div className="py-8 text-center border border-dashed border-slate-200 rounded-xl text-sm text-slate-500">
+            No simulated or real events logged yet. Run a test impact or speed bump simulation above to inspect detector behavior.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 text-xs text-slate-500">
+                  <th className="py-2.5 pr-4 font-medium">Time</th>
+                  <th className="py-2.5 pr-4 font-medium">Trigger</th>
+                  <th className="py-2.5 pr-4 font-medium">Outcome</th>
+                  <th className="py-2.5 pr-4 font-medium">Details</th>
+                  <th className="py-2.5 font-medium text-right">Coordinates</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {alertLogs.map((log) => (
+                  <tr key={log.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 pr-4 font-mono text-xs tabular-nums text-slate-500 whitespace-nowrap">
+                      {log.timestamp}
+                    </td>
+                    <td className="py-2.5 pr-4 font-medium text-slate-900 whitespace-nowrap">
+                      {log.triggerType}
+                    </td>
+                    <td className="py-2.5 pr-4 whitespace-nowrap">
+                      <span
+                        className={`text-xs font-semibold ${
+                          log.outcome === 'Dispatched'
+                            ? 'text-red-700'
+                            : log.outcome === 'Cancelled by User'
+                            ? 'text-emerald-700'
+                            : 'text-amber-700'
+                        }`}
+                      >
+                        {log.outcome}
+                      </span>
+                    </td>
+                    <td className="py-2.5 pr-4 text-xs text-slate-600 max-w-md">{log.summary}</td>
+                    <td className="py-2.5 font-mono text-xs tabular-nums text-slate-500 text-right whitespace-nowrap">
+                      {log.coordinates.lat.toFixed(4)}, {log.coordinates.lng.toFixed(4)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+};

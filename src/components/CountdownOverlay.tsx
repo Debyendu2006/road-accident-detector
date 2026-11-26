@@ -1,0 +1,425 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  ExternalLink,
+  Hospital,
+  MessageSquare,
+  PhoneCall,
+  RefreshCw,
+  ShieldCheck,
+  Volume2,
+  VolumeX,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import {
+  CrashDetectionSignals,
+  CustomEmergencyNumber,
+  EmergencyContact,
+  GeoLocationState,
+  MedicalProfile,
+} from '../types/safety';
+import { emergencyAlarm } from '../utils/alarmAudio';
+import {
+  buildEmergencySmsText,
+  buildSmsHref,
+  buildWhatsAppFallbackHref,
+} from '../utils/crashEngine';
+
+interface CountdownOverlayProps {
+  triggerLabel: string;
+  initialDispatched?: boolean;
+  signals: CrashDetectionSignals | null;
+  contacts: EmergencyContact[];
+  customNumbers: CustomEmergencyNumber[];
+  medicalProfile: MedicalProfile;
+  location: GeoLocationState;
+  isOnline: boolean;
+  onCancelOk: () => void;
+  onAlertDispatched: () => void;
+  onOpenHospitals: () => void;
+}
+
+export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
+  triggerLabel,
+  initialDispatched = false,
+  signals,
+  contacts,
+  customNumbers,
+  medicalProfile,
+  location,
+  isOnline,
+  onCancelOk,
+  onAlertDispatched,
+  onOpenHospitals,
+}) => {
+  const [secondsLeft, setSecondsLeft] = useState(initialDispatched ? 0 : 30);
+  const [dispatched, setDispatched] = useState(initialDispatched);
+  const [muted, setMuted] = useState(false);
+  const [copiedSms, setCopiedSms] = useState(false);
+  const [allowReal112, setAllowReal112] = useState(false);
+  const [autoDialOnExpiry, setAutoDialOnExpiry] = useState(false);
+  const [autoDialAttempted, setAutoDialAttempted] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
+
+  const smsText = buildEmergencySmsText({
+    profile: medicalProfile,
+    lat: location.lat,
+    lng: location.lng,
+    triggerLabel,
+  });
+  const smsHref = buildSmsHref(contacts, smsText);
+  const whatsappHref = buildWhatsAppFallbackHref(contacts, smsText);
+  const activeRecipients = contacts.filter((c) => c.smsEnabled);
+  const primaryContact =
+    contacts.find((c) => c.isPrimary) ?? activeRecipients[0] ?? null;
+
+  const indiaFallbackNumbers = customNumbers.filter((n) => n.worksWithoutRecharge);
+
+  useEffect(() => {
+    if (initialDispatched) {
+      onAlertDispatched();
+      return;
+    }
+    emergencyAlarm.start(muted);
+    return () => {
+      emergencyAlarm.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!dispatched) {
+      emergencyAlarm.setMuted(muted);
+    }
+  }, [muted, dispatched]);
+
+  const triggerDialEscalation = () => {
+    const targetNumber = primaryContact?.phone || '112';
+    setAutoDialAttempted(true);
+    try {
+      window.location.href = `tel:${targetNumber}`;
+    } catch {
+      // Browser blocked programmatic tel: launch
+    }
+  };
+
+  useEffect(() => {
+    if (dispatched) {
+      emergencyAlarm.stop();
+      return;
+    }
+
+    if (secondsLeft <= 0) {
+      setDispatched(true);
+      onAlertDispatched();
+      if (autoDialOnExpiry && allowReal112) {
+        triggerDialEscalation();
+      }
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      setSecondsLeft((prev) => prev - 1);
+    }, 1000);
+
+    return () => window.clearTimeout(timer);
+  }, [secondsLeft, dispatched, onAlertDispatched, autoDialOnExpiry, allowReal112]);
+
+  const handleDispatchNow = () => {
+    setDispatched(true);
+    emergencyAlarm.stop();
+    onAlertDispatched();
+    if (autoDialOnExpiry && allowReal112) {
+      triggerDialEscalation();
+    }
+  };
+
+  const handleCopySms = async () => {
+    try {
+      await navigator.clipboard.writeText(smsText);
+      setCopiedSms(true);
+      window.setTimeout(() => setCopiedSms(false), 2000);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  const progress = Math.max(0, (secondsLeft / 30) * 100);
+  const radius = 78;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = circumference * (1 - progress / 100);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Emergency Crash Countdown"
+      className="fixed inset-0 z-50 bg-slate-950/95 backdrop-blur-md text-white flex items-center justify-center p-4 overflow-y-auto"
+    >
+      <div className="w-full max-w-2xl bg-slate-900 border border-slate-800 rounded-3xl p-6 sm:p-8 shadow-2xl my-auto">
+        {!dispatched ? (
+          <div className="flex flex-col items-center text-center">
+            <div className="w-full flex items-center justify-between gap-4">
+              <span className="text-xs font-medium text-red-400">
+                {triggerLabel} · Alert Countdown Active
+              </span>
+              <button
+                type="button"
+                onClick={() => setMuted(!muted)}
+                className="min-h-[44px] px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 flex items-center gap-1.5 cursor-pointer"
+              >
+                {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+                {muted ? 'Unmute Alarm' : 'Mute Alarm'}
+              </button>
+            </div>
+
+            {/* Countdown Ring */}
+            <div className="relative mt-6 mb-5 w-48 h-48 flex items-center justify-center">
+              <svg className="w-48 h-48 -rotate-90" viewBox="0 0 180 180">
+                <circle
+                  cx="90"
+                  cy="90"
+                  r={radius}
+                  stroke="#1e293b"
+                  strokeWidth="10"
+                  fill="none"
+                />
+                <circle
+                  cx="90"
+                  cy="90"
+                  r={radius}
+                  stroke="#dc2626"
+                  strokeWidth="10"
+                  strokeLinecap="round"
+                  fill="none"
+                  strokeDasharray={circumference}
+                  strokeDashoffset={dashOffset}
+                  className="transition-all duration-700 ease-linear"
+                />
+              </svg>
+              <div className="absolute inset-0 flex flex-col items-center justify-center">
+                <span className="font-mono text-6xl font-bold tabular-nums text-white">
+                  {secondsLeft}
+                </span>
+                <span className="text-xs text-slate-400 mt-1">seconds</span>
+              </div>
+            </div>
+
+            <h2 className="text-2xl sm:text-3xl font-bold tracking-tight text-balance">
+              Are you okay? Crash impact detected.
+            </h2>
+            <p className="mt-2 text-sm text-slate-300 max-w-lg">
+              {signals?.reason ||
+                'If you do not cancel before the timer finishes, your live Google Maps location and medical ID will be prepared for your emergency contacts.'}
+            </p>
+
+            {/* Primary Safe Cancel CTA (Thumb-friendly) */}
+            <div className="mt-7 w-full space-y-3">
+              <button
+                type="button"
+                onClick={() => {
+                  emergencyAlarm.stop();
+                  onCancelOk();
+                }}
+                className="w-full min-h-[60px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-display font-bold text-lg flex items-center justify-center gap-2.5 transition-all cursor-pointer"
+              >
+                <ShieldCheck className="w-5 h-5" />
+                I&apos;m OK — Cancel Alert
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDispatchNow}
+                className="w-full min-h-[48px] rounded-xl bg-red-600 hover:bg-red-700 text-white font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                Send Emergency Alert Now
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="space-y-5">
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <div className="text-xs font-medium text-red-400">
+                  {triggerLabel} · Emergency Actions Ready
+                </div>
+                <h2 className="mt-1 text-2xl font-bold tracking-tight text-white">
+                  SOS Location &amp; Medical Payload Prepared
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={onCancelOk}
+                aria-label="Close emergency panel"
+                className="min-h-[44px] min-w-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 flex items-center justify-center text-slate-300 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {!isOnline && (
+              <div className="p-3.5 rounded-xl bg-amber-950/70 border border-amber-700/60 text-amber-200 text-xs flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <WifiOff className="w-4 h-4 shrink-0 text-amber-400" />
+                  <span>
+                    Device appears offline. Cellular SMS and 112 calling still work without mobile data.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setRetryCount((c) => c + 1)}
+                  className="px-2.5 py-1 rounded-lg bg-amber-900 hover:bg-amber-800 text-white font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Retry ({retryCount})
+                </button>
+              </div>
+            )}
+
+            {/* Primary & Fallback Alert Channels */}
+            <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-300">
+                  Alert Payload ({activeRecipients.length} SMS{' '}
+                  {activeRecipients.length === 1 ? 'contact' : 'contacts'})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleCopySms}
+                  className="text-xs font-medium text-slate-300 hover:text-white flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedSms ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedSms ? 'Copied' : 'Copy Packet'}
+                </button>
+              </div>
+
+              <p className="font-mono text-xs text-slate-200 leading-relaxed break-words">
+                {smsText}
+              </p>
+
+              <div className="flex flex-wrap gap-2 pt-1">
+                <a
+                  href={smsHref}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-2"
+                >
+                  <MessageSquare className="w-4 h-4" />
+                  1. Send SMS ({activeRecipients.length})
+                </a>
+
+                {whatsappHref && (
+                  <a
+                    href={whatsappHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-700 hover:bg-emerald-600 text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    2. WhatsApp Fallback
+                  </a>
+                )}
+
+                {primaryContact && (
+                  <a
+                    href={`tel:${primaryContact.phone}`}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold inline-flex items-center gap-2"
+                  >
+                    <PhoneCall className="w-4 h-4" />
+                    Call {primaryContact.name.split(' ')[0]}
+                  </a>
+                )}
+
+                <button
+                  type="button"
+                  onClick={onOpenHospitals}
+                  className="min-h-[44px] px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold inline-flex items-center gap-2 cursor-pointer"
+                >
+                  <Hospital className="w-4 h-4" />
+                  Nearby Hospitals
+                </button>
+              </div>
+            </div>
+
+            {/* Medical ID Quick Responder Summary */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-xs text-slate-400">Driver / Rider</div>
+                <div className="mt-0.5 text-sm font-semibold text-white">{medicalProfile.fullName}</div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-xs text-slate-400">Blood Group</div>
+                <div className="mt-0.5 text-sm font-bold text-red-400">{medicalProfile.bloodGroup}</div>
+              </div>
+              <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
+                <div className="text-xs text-slate-400">Allergies</div>
+                <div className="mt-0.5 text-sm font-medium text-white truncate">
+                  {medicalProfile.allergies || 'None listed'}
+                </div>
+              </div>
+            </div>
+
+            {/* India No-Recharge Emergency Fallback & Safe Auto-Dial Escalation */}
+            <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-semibold text-amber-400">
+                    Call Escalation &amp; India Zero-Balance Fallback
+                  </div>
+                  <p className="mt-1 text-xs text-slate-400">
+                    If your SIM has no recharge/balance, regular contacts fail—India emergency numbers (<span className="font-mono text-slate-200">112 / 108 / 100</span>) still connect toll-free.
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !allowReal112;
+                      setAllowReal112(next);
+                      setAutoDialOnExpiry(next);
+                    }}
+                    className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-700 text-xs font-medium text-slate-300 hover:bg-slate-800 cursor-pointer whitespace-nowrap"
+                  >
+                    {allowReal112 ? 'Lock Test Mode' : 'Unlock Emergency Dial'}
+                  </button>
+                </div>
+              </div>
+
+              {autoDialAttempted && (
+                <div className="text-xs text-emerald-300">
+                  Dialer requested for {primaryContact?.phone || '112'}. If that failed due to no SIM recharge, tap 112 below.
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {allowReal112 ? (
+                  <>
+                    {indiaFallbackNumbers.map((item) => (
+                      <a
+                        key={item.id}
+                        href={`tel:${item.number}`}
+                        className="min-h-[42px] px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+                      >
+                        <PhoneCall className="w-3.5 h-3.5" />
+                        {item.number} · {item.label.split(' ')[0]}
+                      </a>
+                    ))}
+                  </>
+                ) : (
+                  <span className="min-h-[42px] px-4 py-2 rounded-xl bg-slate-800 text-slate-400 text-xs font-semibold inline-flex items-center gap-1.5">
+                    <PhoneCall className="w-4 h-4" />
+                    112 / 108 / 100 Dialer Locked in Test Mode (Unlock above for real emergencies)
+                  </span>
+                )}
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Note: Web browsers require one tap to initiate phone calls; silent background <code className="font-mono">ACTION_CALL</code> with automatic zero-balance fallback to <code className="font-mono">112</code> runs in the native Android Kotlin build (see Build Guide).
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
