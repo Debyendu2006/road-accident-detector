@@ -1,5 +1,12 @@
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import test from 'node:test';
+import express from 'express';
+import {
+  createSosRouter,
+  getConfiguredSmsProvider,
+  isEnvConfigured,
+} from '../server/sosRouter';
 import {
   COUNTDOWN_SECONDS,
   CRITICAL_COUNTDOWN_SECONDS,
@@ -293,4 +300,270 @@ test('A7, A8 & Stage D: SMS formatting includes decision label + last HR, I\'m O
     lng: 77.5946,
   });
   assert.ok(followUp.includes("I'm OK"));
+});
+
+test('Server SOS: missing or "not-set" env skips provider cleanly into sms: fallback', () => {
+  assert.equal(isEnvConfigured(undefined), false);
+  assert.equal(isEnvConfigured(''), false);
+  assert.equal(isEnvConfigured('not-set'), false);
+  assert.equal(isEnvConfigured(' NOT-SET '), false);
+  assert.equal(isEnvConfigured('AC12345real'), true);
+
+  assert.equal(
+    getConfiguredSmsProvider({
+      TWILIO_ACCOUNT_SID: 'not-set',
+      TWILIO_AUTH_TOKEN: 'not-set',
+      TWILIO_FROM_NUMBER: 'not-set',
+      MSG91_AUTH_KEY: 'not-set',
+      MSG91_SENDER_ID: 'RDGRD',
+    }),
+    'none'
+  );
+
+  // Skips "not-set" Twilio and falls back to configured MSG91
+  assert.equal(
+    getConfiguredSmsProvider({
+      TWILIO_ACCOUNT_SID: 'not-set',
+      TWILIO_AUTH_TOKEN: 'real-tok',
+      TWILIO_FROM_NUMBER: '+15550001111',
+      MSG91_AUTH_KEY: 'real-msg91-key',
+      MSG91_SENDER_ID: 'RDGRD',
+    }),
+    'msg91'
+  );
+});
+
+test('Server SOS abuse protection: active countdown dispatch, max 5 recipients, IP & device rate limit, daily cap, and clean "not-set" skip', async () => {
+  let fakeNow = 1_700_000_000_000;
+  const app = express();
+  app.use(express.json());
+  app.use(
+    '/api',
+    createSosRouter({
+      env: {
+        TWILIO_ACCOUNT_SID: 'not-set',
+        TWILIO_AUTH_TOKEN: 'not-set',
+        TWILIO_FROM_NUMBER: 'not-set',
+        MSG91_AUTH_KEY: 'not-set',
+      },
+      nowFn: () => fakeNow,
+      maxIpWindow: 4,
+      maxDeviceWindow: 2,
+      maxDailyPerIp: 5,
+      maxDailyPerDevice: 3,
+      maxDailyGlobal: 6,
+    })
+  );
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const address = server.address();
+  const baseUrl = `http://127.0.0.1:${typeof address === 'object' && address ? address.port : 0}`;
+
+  try {
+    const devA = 'rg_device_alpha_001';
+    const devB = 'rg_device_bravo_002';
+
+    // 1. Rejects requests that do NOT come from an active countdown dispatch (no token / forged token)
+    const noTokenRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        recipients: ['+919876543210'],
+        message: 'EMERGENCY SOS test payload without token',
+      }),
+    });
+    assert.equal(noTokenRes.status, 403);
+
+    const forgedTokenRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: 'ZmFrZQ.ZmFrZXNpZw',
+        recipients: ['+919876543210'],
+        message: 'EMERGENCY SOS test payload forged token',
+      }),
+    });
+    assert.equal(forgedTokenRes.status, 403);
+
+    // Helper to mint a real countdown dispatch token
+    async function startCountdown(deviceId: string): Promise<string> {
+      const r = await fetch(`${baseUrl}/api/sos/start-countdown`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ deviceId, countdownSeconds: 10, isTestMode: false }),
+      });
+      assert.equal(r.status, 200);
+      const body = (await r.json()) as { dispatchToken: string };
+      return body.dispatchToken;
+    }
+
+    const tokenA1 = await startCountdown(devA);
+
+    // 2. Token bound to devA is rejected if used by devB
+    const crossDeviceRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devB,
+        dispatchToken: tokenA1,
+        recipients: ['+919876543210'],
+        message: 'EMERGENCY SOS stolen token attempt',
+      }),
+    });
+    assert.equal(crossDeviceRes.status, 403);
+
+    // 3. Rejects > 5 recipients
+    const tooManyRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA1,
+        recipients: [
+          '+919876543211',
+          '+919876543212',
+          '+919876543213',
+          '+919876543214',
+          '+919876543215',
+          '+919876543216',
+        ],
+        message: 'EMERGENCY SOS with 6 recipients should reject',
+      }),
+    });
+    assert.equal(tooManyRes.status, 400);
+
+    // 4. Valid active countdown request with "not-set" providers skips cleanly with 200 & fallbackRequired
+    const okSkipRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA1,
+        recipients: ['+919876543211', '+919876543212'],
+        message: 'EMERGENCY SOS valid active countdown dispatch',
+      }),
+    });
+    assert.equal(okSkipRes.status, 200);
+    const okSkipBody = (await okSkipRes.json()) as {
+      ok: boolean;
+      skipped: boolean;
+      fallbackRequired: boolean;
+      provider: string;
+    };
+    assert.equal(okSkipBody.ok, false);
+    assert.equal(okSkipBody.skipped, true);
+    assert.equal(okSkipBody.fallbackRequired, true);
+    assert.equal(okSkipBody.provider, 'none');
+
+    // 5. Replaying same token for another SOS is rejected 403
+    const replayRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA1,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS replay attack',
+      }),
+    });
+    assert.equal(replayRes.status, 403);
+
+    // 6. Per-device sliding-window rate limit (devA allows 2 in window; 3rd returns 429)
+    const tokenA2 = await startCountdown(devA);
+    const devA2Res = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA2,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS second request in window',
+      }),
+    });
+    assert.equal(devA2Res.status, 200);
+
+    const tokenA3 = await startCountdown(devA);
+    const devA3RateRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA3,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS third request hits device window limit',
+      }),
+    });
+    assert.equal(devA3RateRes.status, 429);
+
+    // 7. Advance 11 minutes: devA window resets, old token expired (5m TTL), start new countdown and hit daily cap (3)
+    fakeNow += 11 * 60 * 1000;
+    const tokenA3ExpiredRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA3,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS expired token rejected',
+      }),
+    });
+    assert.equal(tokenA3ExpiredRes.status, 403);
+
+    const tokenA3Fresh = await startCountdown(devA);
+    const devAAfterWindowRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA3Fresh,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS third daily request after window',
+      }),
+    });
+    assert.equal(devAAfterWindowRes.status, 200);
+
+    const tokenA4 = await startCountdown(devA);
+    const devADailyCapRes = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devA,
+        dispatchToken: tokenA4,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS fourth request exceeds daily device cap',
+      }),
+    });
+    assert.equal(devADailyCapRes.status, 429);
+
+    // 8. Different device on same IP hits per-IP window / daily cap too (IP cap = 5, currently 3 used)
+    const tokenB1 = await startCountdown(devB);
+    const devB1Res = await fetch(`${baseUrl}/api/sos`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        kind: 'sos',
+        deviceId: devB,
+        dispatchToken: tokenB1,
+        recipients: ['+919876543211'],
+        message: 'EMERGENCY SOS devB request 1',
+      }),
+    });
+    assert.equal(devB1Res.status, 200);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });

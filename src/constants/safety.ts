@@ -1,4 +1,4 @@
-export const COUNTDOWN_SECONDS = 12;
+export const COUNTDOWN_SECONDS = 10;
 export const CRITICAL_COUNTDOWN_SECONDS = 6;
 export const PHONE_ONLY_COUNTDOWN_SECONDS = 20;
 

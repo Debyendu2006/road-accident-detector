@@ -16,7 +16,27 @@ const KEYS = {
   checklist: 'roadguard_build_checklist_v1',
   theme: 'roadguard_theme_v1',
   onboardingDone: 'roadguard_onboarding_done_v1',
+  deviceId: 'roadguard_device_id_v1',
 };
+
+const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{12,64}$/;
+
+export function getOrCreateDeviceId(): string {
+  try {
+    const existing = localStorage.getItem(KEYS.deviceId);
+    if (existing && DEVICE_ID_RE.test(existing)) {
+      return existing;
+    }
+    const generated =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? `rg_${crypto.randomUUID().replace(/-/g, '')}`
+        : `rg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+    localStorage.setItem(KEYS.deviceId, generated);
+    return generated;
+  } catch {
+    return `rg_mem_${Date.now().toString(36)}`;
+  }
+}
 
 const VALID_BLOOD_GROUPS: ReadonlySet<MedicalProfile['bloodGroup']> = new Set([
   'O+',

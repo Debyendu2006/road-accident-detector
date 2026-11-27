@@ -32,13 +32,13 @@ const PHASES: BuildPhase[] = [
   {
     id: 'phase-2',
     phaseTitle: '02. Phase 2 — Crash Detection',
-    subtitle: 'Accelerometer, gyroscope, speed delta fusion, and 12-second alarm countdown.',
+    subtitle: 'Accelerometer, gyroscope, speed delta fusion, and 10-second alarm countdown.',
     kotlinPrompt:
-      'Add Phase 2 to our Kotlin app: register SensorManager listeners for TYPE_ACCELEROMETER and TYPE_GYROSCOPE at SENSOR_DELAY_GAME. Trigger a 12-second full-screen CountdownActivity with ToneGenerator alarm, vibration, and an "I\'m OK" cancel button only when impact > 4G coincides with a sharp GPS speed drop and post-impact stillness.',
+      'Add Phase 2 to our Kotlin app: register SensorManager listeners for TYPE_ACCELEROMETER and TYPE_GYROSCOPE at SENSOR_DELAY_GAME. Trigger a 10-second full-screen CountdownActivity with ToneGenerator alarm, vibration, and an "I\'m OK" cancel button only when impact > 4G coincides with a sharp GPS speed drop and post-impact stillness.',
     tasks: [
       { id: 'p2-sensors', label: 'Read accelerometer, gyroscope tilt, and GPS speed smoothly' },
       { id: 'p2-fusion', label: 'Combine impact spike + sharp speed drop + bike lean/fall rules' },
-      { id: 'p2-countdown', label: 'Build 12s audible countdown screen with large "I\'m OK" cancel button' },
+      { id: 'p2-countdown', label: 'Build 10s audible countdown screen with large "I\'m OK" cancel button' },
     ],
   },
   {
@@ -70,10 +70,10 @@ const PHASES: BuildPhase[] = [
     phaseTitle: '05. Hardware Add-On — ESP32 Standalone Node',
     subtitle: 'Vehicle-mounted crash beacon working independently of a smartphone.',
     kotlinPrompt:
-      'Write ESP32 Arduino/PlatformIO firmware interfacing an MPU6050 accelerometer/gyro, NEO-6M GPS module, and SIM800L GSM modem to detect > 4G vehicle impacts, wait 12 seconds for a physical cancel push-button, and dispatch an SMS with Google Maps coordinates.',
+      'Write ESP32 Arduino/PlatformIO firmware interfacing an MPU6050 accelerometer/gyro, NEO-6M GPS module, and SIM800L GSM modem to detect > 4G vehicle impacts, wait 10 seconds for a physical cancel push-button, and dispatch an SMS with Google Maps coordinates.',
     tasks: [
       { id: 'p5-wiring', label: 'Wire ESP32 + MPU6050 IMU + NEO-6M GPS + SIM800L GSM + buzzer' },
-      { id: 'p5-button', label: 'Add physical dashboard "I\'m OK" cancel button and 12s piezo alarm' },
+      { id: 'p5-button', label: 'Add physical dashboard "I\'m OK" cancel button and 10s piezo alarm' },
     ],
   },
 ];

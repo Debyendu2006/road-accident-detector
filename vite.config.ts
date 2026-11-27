@@ -24,7 +24,7 @@ export default defineConfig(() => {
           name: 'RoadGuard SOS — Crash Detection & Emergency Response',
           short_name: 'RoadGuard',
           description:
-            'Automated crash detection, 12-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder.',
+            'Automated crash detection, 10-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder.',
           theme_color: '#0F172A',
           background_color: '#F8FAFC',
           display: 'standalone',

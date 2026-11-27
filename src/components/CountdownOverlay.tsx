@@ -26,13 +26,11 @@ import {
   MedicalProfile,
 } from '../types/safety';
 import { emergencyAlarm } from '../utils/alarmAudio';
-import {
-  buildEmergencySmsText,
-  buildImOkFollowUpText,
-  buildSmsHref,
-  buildWhatsAppFallbackHref,
-} from '../utils/crashEngine';
+import { buildSmsHref, buildEmergencySmsText, buildImOkFollowUpText, buildWhatsAppFallbackHref } from '../utils/crashEngine';
 import { sanitizePhoneNumber } from '../utils/security';
+import { getOrCreateDeviceId } from '../utils/storage';
+
+const MAX_RECIPIENTS_PER_SOS = 5;
 
 interface CountdownOverlayProps {
   triggerLabel: string;
@@ -100,6 +98,8 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   const smsLinkRef = useRef<HTMLAnchorElement | null>(null);
   const imOkSmsLinkRef = useRef<HTMLAnchorElement | null>(null);
   const sequenceStartedRef = useRef(false);
+  const deviceIdRef = useRef<string>(getOrCreateDeviceId());
+  const dispatchTokenPromiseRef = useRef<Promise<string | null> | null>(null);
 
   const smsText = buildEmergencySmsText({
     profile: medicalProfile,
@@ -121,12 +121,14 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   const imOkSmsHref = buildSmsHref(contacts, imOkText);
   const whatsappHref = buildWhatsAppFallbackHref(contacts, smsText);
 
-  const activeRecipients = contacts.filter(
-    (c) => c.smsEnabled && sanitizePhoneNumber(c.phone).length > 0
-  );
+  // Prioritize primary contact first, cap server SMS recipients at MAX_RECIPIENTS_PER_SOS (5)
+  const activeRecipients = [...contacts]
+    .sort((a, b) => Number(b.isPrimary) - Number(a.isPrimary))
+    .filter((c) => c.smsEnabled && sanitizePhoneNumber(c.phone).length > 0);
   const recipientPhones = activeRecipients
     .map((c) => sanitizePhoneNumber(c.phone))
-    .filter((p) => p.length >= 7);
+    .filter((p) => p.length >= 7)
+    .slice(0, MAX_RECIPIENTS_PER_SOS);
 
   const primaryContact =
     contacts.find((c) => c.isPrimary && sanitizePhoneNumber(c.phone).length > 0) ??
@@ -137,6 +139,33 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
   const indiaFallbackNumbers = customNumbers.filter(
     (n) => n.worksWithoutRecharge && sanitizePhoneNumber(n.number).length > 0
   );
+
+  // Register this active countdown with the backend so POST /api/sos can verify dispatch origin
+  useEffect(() => {
+    if (isTestMode || !isOnline) {
+      dispatchTokenPromiseRef.current = Promise.resolve(null);
+      return;
+    }
+
+    dispatchTokenPromiseRef.current = (async () => {
+      try {
+        const res = await fetch('/api/sos/start-countdown', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            deviceId: deviceIdRef.current,
+            countdownSeconds: totalCountdownSeconds,
+            isTestMode: false,
+          }),
+        });
+        if (!res.ok) return null;
+        const data = (await res.json()) as { ok?: boolean; dispatchToken?: string };
+        return data.ok && typeof data.dispatchToken === 'string' ? data.dispatchToken : null;
+      } catch {
+        return null;
+      }
+    })();
+  }, [isOnline, isTestMode, totalCountdownSeconds]);
 
   // Sequential automated emergency workflow
   const runSequentialEmergencyTasks = useCallback(async () => {
@@ -183,38 +212,53 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
       smsLaunch: 'running',
     }));
 
-    // Step 2: Dispatch via Express /api/sos first when online and recipients exist
+    // Step 2: Dispatch via Express /api/sos when online, recipients exist, and active token is present
     let apiSent = false;
     if (isOnline && recipientPhones.length > 0) {
       try {
-        const res = await fetch('/api/sos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            kind: 'sos',
-            isTestMode: false,
-            recipients: recipientPhones,
-            message: smsText,
-          }),
-        });
-        const data = (await res.json()) as {
-          ok?: boolean;
-          provider?: string;
-          deliveredCount?: number;
-          error?: string;
-        };
-        if (res.ok && data.ok) {
-          apiSent = true;
-          setServerSmsStatus(
-            `Real SMS sent via server (${data.provider}) to ${data.deliveredCount ?? recipientPhones.length} contact(s).`
-          );
+        const dispatchToken = dispatchTokenPromiseRef.current
+          ? await dispatchTokenPromiseRef.current
+          : null;
+
+        if (dispatchToken) {
+          const res = await fetch('/api/sos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'sos',
+              isTestMode: false,
+              deviceId: deviceIdRef.current,
+              dispatchToken,
+              recipients: recipientPhones,
+              message: smsText,
+            }),
+          });
+          const data = (await res.json()) as {
+            ok?: boolean;
+            skipped?: boolean;
+            fallbackRequired?: boolean;
+            provider?: string;
+            deliveredCount?: number;
+            message?: string;
+            error?: string;
+          };
+          if (res.ok && data.ok) {
+            apiSent = true;
+            setServerSmsStatus(
+              `Real SMS sent via server (${data.provider}) to ${data.deliveredCount ?? recipientPhones.length} contact(s).`
+            );
+          } else {
+            setServerSmsStatus(
+              data.skipped
+                ? 'Using device SMS composer fallback (no server SMS provider configured).'
+                : data.message || data.error || 'Using device SMS composer fallback.'
+            );
+          }
         } else {
-          setServerSmsStatus(
-            data.error || 'Server SMS unavailable; launched device SMS fallback.'
-          );
+          setServerSmsStatus('Using device SMS composer fallback.');
         }
       } catch {
-        setServerSmsStatus('Server unreachable; launched device SMS composer fallback.');
+        setServerSmsStatus('Using device SMS composer fallback.');
       }
     } else if (!isOnline) {
       setServerSmsStatus('Device offline; launched cellular sms: composer fallback.');
@@ -331,19 +375,26 @@ export const CountdownOverlay: React.FC<CountdownOverlayProps> = ({
     let apiSent = false;
     if (isOnline && recipientPhones.length > 0) {
       try {
-        const res = await fetch('/api/sos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            kind: 'im_ok',
-            isTestMode: false,
-            recipients: recipientPhones,
-            message: imOkText,
-          }),
-        });
-        const data = (await res.json()) as { ok?: boolean };
-        if (res.ok && data.ok) {
-          apiSent = true;
+        const dispatchToken = dispatchTokenPromiseRef.current
+          ? await dispatchTokenPromiseRef.current
+          : null;
+        if (dispatchToken) {
+          const res = await fetch('/api/sos', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              kind: 'im_ok',
+              isTestMode: false,
+              deviceId: deviceIdRef.current,
+              dispatchToken,
+              recipients: recipientPhones,
+              message: imOkText,
+            }),
+          });
+          const data = (await res.json()) as { ok?: boolean };
+          if (res.ok && data.ok) {
+            apiSent = true;
+          }
         }
       } catch {
         apiSent = false;

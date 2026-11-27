@@ -398,15 +398,15 @@ export function resolveCrashConfirmationMatrix(params: {
     };
   }
 
-  // Row 3: Watch not connected, no data / stale, or conflicting evidence -> preserve existing 12s flow
+  // Row 3: Watch not connected, no data / stale, or conflicting evidence -> preserve existing countdown flow
   return {
     decision: 'UNKNOWN',
     decisionLabel: 'UNKNOWN',
     countdownSeconds: COUNTDOWN_SECONDS,
     promptHeadline: 'Are you okay? Crash impact detected.',
     reason: watchDataStale
-      ? 'Watch connected with no recent heart-rate/motion data. Using standard 12s crash flow.'
-      : 'Watch not connected or evidence inconclusive. Using standard 12s crash flow.',
+      ? `Watch connected with no recent heart-rate/motion data. Using standard ${COUNTDOWN_SECONDS}s crash flow.`
+      : `Watch not connected or evidence inconclusive. Using standard ${COUNTDOWN_SECONDS}s crash flow.`,
     lastHeartRate,
   };
 }
