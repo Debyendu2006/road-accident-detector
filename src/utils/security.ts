@@ -3,7 +3,7 @@
  * Prevents USSD/MMI dialer injection, unsafe URL schemes, and tampered local storage payloads.
  */
 
-const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/g;
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]+/g;
 
 /**
  * Strips control characters and enforces a bounded plain-text length.

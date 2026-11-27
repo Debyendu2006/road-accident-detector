@@ -5,6 +5,7 @@ import {
   Bluetooth,
   Car,
   Compass,
+  FlaskConical,
   Gauge,
   Navigation,
   PhoneCall,
@@ -12,23 +13,33 @@ import {
   ShieldAlert,
   ShieldCheck,
   Smartphone,
+  SunMedium,
+  Users,
   Zap,
 } from 'lucide-react';
+import { COUNTDOWN_SECONDS, MEDICAL_SAFETY_DISCLAIMER } from '../constants/safety';
 import {
   AlertLogEntry,
   CrashDetectionSignals,
+  CrashMatrixDecision,
   GeoLocationState,
   SensorSample,
   VehicleMode,
+  WearableEvidence,
 } from '../types/safety';
 import {
   CRASH_THRESHOLDS,
+  HighPassGravityFilter,
   evaluateCrashSignals,
   evaluateRollingSensorWindow,
+  resolveCrashConfirmationMatrix,
 } from '../utils/crashEngine';
+import { WearableCard } from './WearableCard';
 
 interface DriveMonitorViewProps {
   drivingMode: boolean;
+  canArmDrivingMode: boolean;
+  onRequireContactForDriveMode: () => void;
   onToggleDrivingMode: (enabled: boolean) => void;
   vehicleMode: VehicleMode;
   onChangeVehicleMode: (mode: VehicleMode) => void;
@@ -37,10 +48,34 @@ interface DriveMonitorViewProps {
   onToggleLiveGps: () => void;
   gpsLoading: boolean;
   gpsError: string | null;
+  wakeLockActive: boolean;
+  wakeLockSupported: boolean;
   alertLogs: AlertLogEntry[];
   isDark: boolean;
-  onCrashDetected: (signals: CrashDetectionSignals, triggerType: 'Crash Sensor' | 'Bike Fall') => void;
-  onFalseAlarmFiltered: (signals: CrashDetectionSignals) => void;
+  webBluetoothSupported: boolean;
+  wearableEvidence: WearableEvidence;
+  wearableDeviceName: string | null;
+  wearableStatusMsg: string | null;
+  hrBaselineAvg: number | null;
+  hrSampleCount: number;
+  activeProviderKind: 'none' | 'ble' | 'mock';
+  onConnectBluetooth: () => Promise<void>;
+  onDisconnectWearable: () => Promise<void>;
+  onConnectMockWatch: () => Promise<void>;
+  onMockNormalHr: () => void;
+  onMockSuddenDrop: () => void;
+  onMockFlatline: () => void;
+  onMockWatchImpact: () => void;
+  onMockWristMoving: (moving: boolean) => void;
+  onMockDisconnect: () => void;
+  onMockNoData: () => void;
+  onCrashDetected: (
+    signals: CrashDetectionSignals,
+    triggerType: 'Crash Sensor' | 'Bike Fall' | 'Test Simulation',
+    matrixDecision: CrashMatrixDecision,
+    isTestMode: boolean
+  ) => void;
+  onFalseAlarmFiltered: (signals: CrashDetectionSignals, isTestMode: boolean) => void;
   onManualSos: () => void;
   onImmediateSos: () => void;
 }
@@ -49,6 +84,8 @@ type SensorAutoState = 'auto-active' | 'desktop-baseline';
 
 export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
   drivingMode,
+  canArmDrivingMode,
+  onRequireContactForDriveMode,
   onToggleDrivingMode,
   vehicleMode,
   onChangeVehicleMode,
@@ -57,8 +94,27 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
   onToggleLiveGps,
   gpsLoading,
   gpsError,
+  wakeLockActive,
+  wakeLockSupported,
   alertLogs,
   isDark,
+  webBluetoothSupported,
+  wearableEvidence,
+  wearableDeviceName,
+  wearableStatusMsg,
+  hrBaselineAvg,
+  hrSampleCount,
+  activeProviderKind,
+  onConnectBluetooth,
+  onDisconnectWearable,
+  onConnectMockWatch,
+  onMockNormalHr,
+  onMockSuddenDrop,
+  onMockFlatline,
+  onMockWatchImpact,
+  onMockWristMoving,
+  onMockDisconnect,
+  onMockNoData,
   onCrashDetected,
   onFalseAlarmFiltered,
   onManualSos,
@@ -70,13 +126,13 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
   const [hardwareStreaming, setHardwareStreaming] = useState(false);
   const [holdProgress, setHoldProgress] = useState(0);
 
-  const [currentAccelG, setCurrentAccelG] = useState(1.0);
-  const [currentSpeedKmh, setCurrentSpeedKmh] = useState(location.speedKmh || 54);
+  const [currentAccelG, setCurrentAccelG] = useState(0.05);
+  const [currentSpeedKmh, setCurrentSpeedKmh] = useState<number | null>(location.speedKmh);
   const [currentRollDeg, setCurrentRollDeg] = useState(2);
   const [lastEvaluation, setLastEvaluation] = useState<CrashDetectionSignals>(() =>
     evaluateCrashSignals({
       vehicleMode,
-      impactPeakG: 1.0,
+      impactPeakG: 0.1,
       preImpactSpeedKmh: 54,
       postImpactSpeedKmh: 54,
       rollAngleDeg: 2,
@@ -86,22 +142,44 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
 
   const samplesRef = useRef<SensorSample[]>([]);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
-  const simSpikeRef = useRef<{ accelG: number; speedKmh: number; rollDeg: number; framesLeft: number } | null>(null);
-  const hardwareSensorRef = useRef<{ accelG: number; rollDeg: number; lastEventAt: number }>({
-    accelG: 1.0,
+  const simSpikeRef = useRef<{
+    accelG: number;
+    speedKmh: number;
+    rollDeg: number;
+    framesLeft: number;
+  } | null>(null);
+  const hardwareSensorRef = useRef<{
+    linearAccelG: number;
+    totalAccelG: number;
+    rollDeg: number;
+    lastEventAt: number;
+  }>({
+    linearAccelG: 0.05,
+    totalAccelG: 1.0,
     rollDeg: 0,
     lastEventAt: 0,
   });
+  const gravityFilterRef = useRef(new HighPassGravityFilter(CRASH_THRESHOLDS.highPassAlpha));
   const lastHardwareEvalAtRef = useRef<number>(0);
   const holdIntervalRef = useRef<number | null>(null);
   const isDarkRef = useRef(isDark);
   isDarkRef.current = isDark;
+  const wearableRef = useRef(wearableEvidence);
+  wearableRef.current = wearableEvidence;
 
   useEffect(() => {
     if (location.source === 'gps') {
       setCurrentSpeedKmh(location.speedKmh);
     }
   }, [location.source, location.speedKmh]);
+
+  const handleDriveModeToggle = (nextEnabled: boolean) => {
+    if (nextEnabled && !canArmDrivingMode) {
+      onRequireContactForDriveMode();
+      return;
+    }
+    onToggleDrivingMode(nextEnabled);
+  };
 
   const handleAutoConditionToggle = (type: 'bt' | 'motion', nextVal: boolean) => {
     const nextBt = type === 'bt' ? nextVal : carBluetoothConnected;
@@ -110,13 +188,13 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
     if (type === 'motion') setMotionConfirmed(nextVal);
 
     if (nextBt && nextMotion && !drivingMode) {
-      onToggleDrivingMode(true);
+      handleDriveModeToggle(true);
     } else if ((!nextBt || !nextMotion) && drivingMode) {
-      onToggleDrivingMode(false);
+      handleDriveModeToggle(false);
     }
   };
 
-  // Automatically attach Android phone accelerometer & gyroscope listeners on startup
+  // Automatically attach Android/device accelerometer & gyroscope listeners with high-pass gravity removal
   useEffect(() => {
     if (!('DeviceMotionEvent' in window)) {
       setSensorAutoState('desktop-baseline');
@@ -124,14 +202,37 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
     }
 
     const handleMotion = (event: DeviceMotionEvent) => {
-      const acc = event.accelerationIncludingGravity;
-      if (!acc) return;
-      const x = acc.x ?? 0;
-      const y = acc.y ?? 0;
-      const z = acc.z ?? 9.81;
-      const gForce = Math.sqrt(x * x + y * y + z * z) / 9.81;
-      hardwareSensorRef.current.accelG = Number(gForce.toFixed(2));
-      hardwareSensorRef.current.lastEventAt = Date.now();
+      const accG = event.accelerationIncludingGravity;
+      const accLinear = event.acceleration;
+      if (!accG && !accLinear) return;
+
+      const xG = accG?.x ?? 0;
+      const yG = accG?.y ?? 0;
+      const zG = accG?.z ?? 9.81;
+
+      const filtered = gravityFilterRef.current.update(xG, yG, zG);
+      let linearAccelG = filtered.linearAccelG;
+
+      // Prefer OS-provided linear acceleration when present, keeping high-pass fallback
+      if (
+        accLinear &&
+        typeof accLinear.x === 'number' &&
+        typeof accLinear.y === 'number' &&
+        typeof accLinear.z === 'number'
+      ) {
+        const osMag =
+          Math.sqrt(
+            accLinear.x * accLinear.x + accLinear.y * accLinear.y + accLinear.z * accLinear.z
+          ) / 9.81;
+        linearAccelG = Number(Math.max(linearAccelG, osMag).toFixed(3));
+      }
+
+      hardwareSensorRef.current = {
+        linearAccelG,
+        totalAccelG: filtered.totalAccelG,
+        rollDeg: hardwareSensorRef.current.rollDeg,
+        lastEventAt: Date.now(),
+      };
     };
 
     const handleOrientation = (event: DeviceOrientationEvent) => {
@@ -150,15 +251,16 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
     };
   }, []);
 
-  // 20Hz Sensor Telemetry, Rolling-Window Hardware Fusion & Waveform Renderer
+  // 20Hz Sensor Telemetry, Real-Timestamp Rolling Window Fusion & Waveform Renderer
   useEffect(() => {
     const tick = window.setInterval(() => {
       const now = Date.now();
       const hasLiveHardware = now - hardwareSensorRef.current.lastEventAt < 2500;
       setHardwareStreaming(hasLiveHardware);
 
-      let accel = 1.0 + (Math.random() - 0.5) * 0.14;
-      let speed =
+      let accel = 0.06 + Math.random() * 0.08;
+      let totalAccel = 1.0 + (Math.random() - 0.5) * 0.08;
+      let speed: number | null =
         location.source === 'gps'
           ? location.speedKmh
           : drivingMode
@@ -171,6 +273,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
 
       if (simSpikeRef.current && simSpikeRef.current.framesLeft > 0) {
         accel = simSpikeRef.current.accelG;
+        totalAccel = simSpikeRef.current.accelG;
         speed = simSpikeRef.current.speedKmh;
         roll = simSpikeRef.current.rollDeg;
         simSpikeRef.current.framesLeft -= 1;
@@ -178,32 +281,53 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
           simSpikeRef.current = null;
         }
       } else if (hasLiveHardware) {
-        accel = hardwareSensorRef.current.accelG;
+        accel = hardwareSensorRef.current.linearAccelG;
+        totalAccel = hardwareSensorRef.current.totalAccelG;
         roll = hardwareSensorRef.current.rollDeg;
       }
 
       if (!simSpikeRef.current) {
         setCurrentAccelG(Number(accel.toFixed(2)));
-        setCurrentSpeedKmh(Math.max(0, Math.round(speed)));
+        setCurrentSpeedKmh(speed !== null ? Math.max(0, Math.round(speed)) : null);
         setCurrentRollDeg(Math.round(roll));
       }
 
-      const nextSamples = [
-        ...samplesRef.current.slice(-79),
-        { timestamp: now, accelG: accel, speedKmh: Math.max(0, speed), rollDeg: roll },
+      const nextSamples: SensorSample[] = [
+        ...samplesRef.current.slice(-119),
+        {
+          timestamp: now,
+          accelG: accel,
+          totalAccelG: totalAccel,
+          speedKmh: speed !== null ? Math.max(0, speed) : null,
+          rollDeg: roll,
+        },
       ];
       samplesRef.current = nextSamples;
 
-      // Evaluate real rolling hardware window automatically when phone accelerometer is streaming
+      // Evaluate real rolling hardware window automatically when phone accelerometer streams
       if (hasLiveHardware && drivingMode && now - lastHardwareEvalAtRef.current > 6000) {
         const rollingEval = evaluateRollingSensorWindow(nextSamples, vehicleMode);
         if (rollingEval) {
           lastHardwareEvalAtRef.current = now;
           setLastEvaluation(rollingEval);
-          if (rollingEval.confidenceLabel === 'Crash Confirmed') {
-            onCrashDetected(rollingEval, vehicleMode === 'bike' ? 'Bike Fall' : 'Crash Sensor');
+          if (
+            rollingEval.confidenceLabel === 'Crash Confirmed' ||
+            rollingEval.confidenceLabel === 'Low Confidence (Possible Phone Drop)'
+          ) {
+            const matrix = resolveCrashConfirmationMatrix({
+              phoneImpactAt: now,
+              phoneLikelyDropped: rollingEval.phoneLikelyDropped,
+              wearable: wearableRef.current,
+              now,
+            });
+            onCrashDetected(
+              rollingEval,
+              vehicleMode === 'bike' ? 'Bike Fall' : 'Crash Sensor',
+              matrix,
+              false
+            );
           } else if (rollingEval.confidenceLabel === 'Transient Jolt Filtered') {
-            onFalseAlarmFiltered(rollingEval);
+            onFalseAlarmFiltered(rollingEval, false);
           }
         }
       }
@@ -256,22 +380,29 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
       ctx.stroke();
       ctx.restore();
 
-      if (nextSamples.length > 1) {
+      const drawSamples = nextSamples.slice(-80);
+      if (drawSamples.length > 1) {
         ctx.strokeStyle = dark ? '#94a3b8' : '#64748b';
         ctx.lineWidth = 1.75;
         ctx.beginPath();
-        nextSamples.forEach((s, idx) => {
+        let startedSpeed = false;
+        drawSamples.forEach((s, idx) => {
+          if (s.speedKmh === null) return;
           const x = (idx / 79) * w;
           const y = h - (Math.min(s.speedKmh, 120) / 120) * (h - 18) - 9;
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          if (!startedSpeed) {
+            ctx.moveTo(x, y);
+            startedSpeed = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
         });
         ctx.stroke();
 
         ctx.strokeStyle = '#dc2626';
         ctx.lineWidth = 2.25;
         ctx.beginPath();
-        nextSamples.forEach((s, idx) => {
+        drawSamples.forEach((s, idx) => {
           const x = (idx / 79) * w;
           const y = h - (Math.min(s.accelG, gMax) / gMax) * (h - 18) - 9;
           if (idx === 0) ctx.moveTo(x, y);
@@ -320,9 +451,9 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
     setHoldProgress(0);
   };
 
-  // Safe Simulator Actions
+  // TEST MODE Simulator Actions (never trigger real SMS/calls)
   const simulateCarCrash = () => {
-    if (!drivingMode) onToggleDrivingMode(true);
+    const now = Date.now();
     simSpikeRef.current = { accelG: 6.2, speedKmh: 0, rollDeg: 14, framesLeft: 18 };
     setCurrentAccelG(6.2);
     setCurrentSpeedKmh(0);
@@ -335,13 +466,20 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
       postImpactSpeedKmh: 0,
       rollAngleDeg: 14,
       sustainedStillnessSec: 3,
+      phoneLikelyDropped: false,
+    });
+    const matrix = resolveCrashConfirmationMatrix({
+      phoneImpactAt: now,
+      phoneLikelyDropped: false,
+      wearable: wearableEvidence,
+      now,
     });
     setLastEvaluation(signals);
-    onCrashDetected(signals, 'Crash Sensor');
+    onCrashDetected(signals, 'Test Simulation', matrix, true);
   };
 
   const simulateBikeFall = () => {
-    if (!drivingMode) onToggleDrivingMode(true);
+    const now = Date.now();
     onChangeVehicleMode('bike');
     simSpikeRef.current = { accelG: 4.8, speedKmh: 0, rollDeg: 74, framesLeft: 18 };
     setCurrentAccelG(4.8);
@@ -355,9 +493,43 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
       postImpactSpeedKmh: 0,
       rollAngleDeg: 74,
       sustainedStillnessSec: 3,
+      phoneLikelyDropped: false,
+    });
+    const matrix = resolveCrashConfirmationMatrix({
+      phoneImpactAt: now,
+      phoneLikelyDropped: false,
+      wearable: wearableEvidence,
+      now,
     });
     setLastEvaluation(signals);
-    onCrashDetected(signals, 'Bike Fall');
+    onCrashDetected(signals, 'Test Simulation', matrix, true);
+  };
+
+  const simulatePhoneDropTest = () => {
+    const now = Date.now();
+    simSpikeRef.current = { accelG: 4.4, speedKmh: 45, rollDeg: 32, framesLeft: 12 };
+    setCurrentAccelG(4.4);
+    setCurrentSpeedKmh(45);
+    setCurrentRollDeg(32);
+
+    const signals = evaluateCrashSignals({
+      vehicleMode,
+      impactPeakG: 4.4,
+      preImpactSpeedKmh: 45,
+      postImpactSpeedKmh: 44,
+      rollAngleDeg: 32,
+      sustainedStillnessSec: 0,
+      phoneLikelyDropped: true,
+      freeFallDurationMs: 220,
+    });
+    const matrix = resolveCrashConfirmationMatrix({
+      phoneImpactAt: now,
+      phoneLikelyDropped: true,
+      wearable: wearableEvidence,
+      now,
+    });
+    setLastEvaluation(signals);
+    onCrashDetected(signals, 'Test Simulation', matrix, true);
   };
 
   const simulateFalseAlarmBump = () => {
@@ -375,13 +547,55 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
       sustainedStillnessSec: 0,
     });
     setLastEvaluation(signals);
-    onFalseAlarmFiltered(signals);
+    onFalseAlarmFiltered(signals, true);
   };
 
   const gLimit = vehicleMode === 'bike' ? CRASH_THRESHOLDS.bikeImpactG : CRASH_THRESHOLDS.carImpactG;
 
   return (
     <div className="space-y-6">
+      {/* Visible Wake Lock & Keep-Open Notice (A4) */}
+      {drivingMode && (
+        <div
+          role="status"
+          className="rounded-2xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 px-4 py-3 text-xs text-emerald-950 dark:text-emerald-100 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5">
+            <SunMedium className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
+            <span>
+              <strong>Keep RoadGuard open on screen</strong> during your drive to monitor motion sensors continuously.{' '}
+              {wakeLockSupported
+                ? wakeLockActive
+                  ? 'Screen Wake Lock is active so the display stays awake.'
+                  : 'Screen Wake Lock will re-acquire automatically when focused.'
+                : 'Disable auto-lock on older browsers so monitoring stays active.'}
+            </span>
+          </div>
+          <span className="font-mono text-[11px] font-semibold">
+            {wakeLockActive ? 'WAKE LOCK ON' : 'FOREGROUND ONLY'}
+          </span>
+        </div>
+      )}
+
+      {/* Missing Contact Guard Notice (A2) */}
+      {!canArmDrivingMode && (
+        <div className="rounded-2xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 px-4 py-3 text-xs text-amber-950 dark:text-amber-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <Users className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>Drive Mode is locked:</strong> Add at least 1 emergency contact before arming automated crash monitoring.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={onRequireContactForDriveMode}
+            className="px-3 py-1.5 rounded-lg bg-amber-800 hover:bg-amber-900 text-white font-semibold cursor-pointer"
+          >
+            Add Emergency Contact
+          </button>
+        </div>
+      )}
+
       {/* Top Hero Strip: Driving Mode Status & Primary Emergency Control */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <section className="lg:col-span-8 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 flex flex-col justify-between gap-6">
@@ -392,21 +606,27 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 <span aria-hidden="true">·</span>
                 <span>{vehicleMode === 'car' ? 'Four-Wheeler Profile' : 'Two-Wheeler Lean Profile'}</span>
                 <span aria-hidden="true">·</span>
-                <span className={drivingMode ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-slate-600 dark:text-slate-400'}>
-                  {drivingMode ? 'Armed & Monitoring' : 'Standby'}
+                <span
+                  className={
+                    drivingMode
+                      ? 'text-emerald-700 dark:text-emerald-400 font-semibold'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }
+                >
+                  {drivingMode ? 'Armed & Monitoring' : canArmDrivingMode ? 'Standby' : 'Locked (Add Contact)'}
                 </span>
               </div>
               <h1 className="mt-1.5 text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
                 Automated Driving &amp; Crash Detection
               </h1>
               <p className="mt-2 text-sm text-slate-600 dark:text-slate-300 max-w-2xl leading-relaxed">
-                Automatically monitors your phone accelerometer, gyroscope tilt, and GPS speed. Confirmed crashes start a 12-second audible countdown and sequentially execute emergency tasks.
+                Monitors gravity-filtered phone linear acceleration, gyroscope tilt, and GPS speed. Confirmed crashes start a {COUNTDOWN_SECONDS}-second audible countdown and run emergency dispatch.
               </p>
             </div>
 
             <button
               type="button"
-              onClick={() => onToggleDrivingMode(!drivingMode)}
+              onClick={() => handleDriveModeToggle(!drivingMode)}
               className={`min-h-[44px] px-4 py-2.5 rounded-xl text-sm font-semibold transition-colors whitespace-nowrap shrink-0 flex items-center gap-2 cursor-pointer ${
                 drivingMode
                   ? 'bg-emerald-600 text-white hover:bg-emerald-700'
@@ -421,7 +641,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
               ) : (
                 <>
                   <ShieldAlert className="w-4 h-4" />
-                  Start Driving Mode
+                  {canArmDrivingMode ? 'Start Driving Mode' : 'Add Contact First'}
                 </>
               )}
             </button>
@@ -430,7 +650,9 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
           {/* Vehicle Mode Segmented Switch + Auto-Start Triggers */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-4 border-t border-slate-100 dark:border-slate-800">
             <div>
-              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">Vehicle Profile</span>
+              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+                Vehicle Profile
+              </span>
               <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 dark:bg-slate-800 rounded-lg">
                 <button
                   type="button"
@@ -460,7 +682,9 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
             </div>
 
             <div>
-              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">Car Bluetooth Trigger</span>
+              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+                Car Bluetooth Trigger
+              </span>
               <button
                 type="button"
                 onClick={() => handleAutoConditionToggle('bt', !carBluetoothConnected)}
@@ -479,7 +703,9 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
             </div>
 
             <div>
-              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">Motion Confirmation</span>
+              <span className="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-2">
+                Motion Confirmation
+              </span>
               <button
                 type="button"
                 onClick={() => handleAutoConditionToggle('motion', !motionConfirmed)}
@@ -509,9 +735,11 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 {location.accuracyMeters !== null ? ` (±${location.accuracyMeters}m)` : ''}
               </span>
             </div>
-            <h2 className="mt-1.5 text-lg font-bold text-slate-900 dark:text-white">Emergency SOS Activation</h2>
+            <h2 className="mt-1.5 text-lg font-bold text-slate-900 dark:text-white">
+              Emergency SOS Activation
+            </h2>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Tap for a 12-second countdown, or press and hold 1.5s to run sequential emergency dispatch immediately.
+              Tap for a {COUNTDOWN_SECONDS}-second countdown, or press and hold 1.5s to run emergency dispatch immediately.
             </p>
           </div>
 
@@ -522,7 +750,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
               className="w-full min-h-[56px] rounded-xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-display font-bold text-base tracking-tight transition-all flex items-center justify-center gap-2.5 shadow-sm cursor-pointer"
             >
               <PhoneCall className="w-5 h-5" />
-              Trigger SOS (12s)
+              Trigger SOS ({COUNTDOWN_SECONDS}s)
             </button>
 
             <button
@@ -553,11 +781,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
               disabled={gpsLoading}
               className="text-xs font-medium text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline underline-offset-4 cursor-pointer disabled:opacity-50"
             >
-              {gpsLoading
-                ? 'Acquiring GPS…'
-                : liveGpsActive
-                ? 'Pause Live GPS'
-                : 'Resume Live GPS'}
+              {gpsLoading ? 'Acquiring GPS…' : liveGpsActive ? 'Pause Live GPS' : 'Resume Live GPS'}
             </button>
             <span className="text-xs text-slate-500 dark:text-slate-400 truncate max-w-[175px]">
               {gpsError ? gpsError : location.label}
@@ -566,14 +790,37 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
         </section>
       </div>
 
-      {/* Live Sensor Telemetry & Safe Testing Simulator */}
+      {/* Stage C Smartwatch Card */}
+      <WearableCard
+        webBluetoothSupported={webBluetoothSupported}
+        wearableEvidence={wearableEvidence}
+        wearableDeviceName={wearableDeviceName}
+        wearableStatusMsg={wearableStatusMsg}
+        hrBaselineAvg={hrBaselineAvg}
+        hrSampleCount={hrSampleCount}
+        activeProviderKind={activeProviderKind}
+        onConnectBluetooth={onConnectBluetooth}
+        onDisconnect={onDisconnectWearable}
+        onConnectMock={onConnectMockWatch}
+        onMockNormalHr={onMockNormalHr}
+        onMockSuddenDrop={onMockSuddenDrop}
+        onMockFlatline={onMockFlatline}
+        onMockWatchImpact={onMockWatchImpact}
+        onMockWristMoving={onMockWristMoving}
+        onMockDisconnect={onMockDisconnect}
+        onMockNoData={onMockNoData}
+      />
+
+      {/* Live Sensor Telemetry & Safe TEST MODE Simulator */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <section className="lg:col-span-7 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 flex flex-col justify-between gap-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">Live Sensor Stream (20 Hz)</h2>
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Live Sensor Stream (20 Hz · High-Pass Filtered)
+              </h2>
               <div className="mt-0.5 flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                <span>Accelerometer (Crimson)</span>
+                <span>Linear Impact (Crimson)</span>
                 <span aria-hidden="true">·</span>
                 <span>Speed (Slate)</span>
                 <span aria-hidden="true">·</span>
@@ -596,10 +843,11 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
             <div className="p-3 bg-slate-50 dark:bg-slate-950 rounded-xl border border-slate-100 dark:border-slate-800">
               <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-1.5">
                 <Activity className="w-3.5 h-3.5 text-red-600" />
-                Impact Force
+                Linear Impact
               </div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
-                {currentAccelG.toFixed(2)} <span className="text-xs font-normal text-slate-500 dark:text-slate-400">g</span>
+                {currentAccelG.toFixed(2)}{' '}
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">g</span>
               </div>
             </div>
 
@@ -609,7 +857,10 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 GPS Speed
               </div>
               <div className="mt-1 font-mono text-xl font-bold tabular-nums text-slate-900 dark:text-white">
-                {currentSpeedKmh} <span className="text-xs font-normal text-slate-500 dark:text-slate-400">km/h</span>
+                {currentSpeedKmh !== null ? currentSpeedKmh : '--'}{' '}
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  km/h
+                </span>
               </div>
             </div>
 
@@ -632,7 +883,8 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 className={`mt-1 text-sm font-semibold truncate ${
                   lastEvaluation.confidenceLabel === 'Crash Confirmed'
                     ? 'text-red-700 dark:text-red-400'
-                    : lastEvaluation.confidenceLabel === 'Transient Jolt Filtered'
+                    : lastEvaluation.confidenceLabel === 'Low Confidence (Possible Phone Drop)' ||
+                      lastEvaluation.confidenceLabel === 'Transient Jolt Filtered'
                     ? 'text-amber-700 dark:text-amber-400'
                     : 'text-emerald-700 dark:text-emerald-400'
                 }`}
@@ -646,34 +898,47 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
           <div className="relative h-44 w-full bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
             <canvas ref={canvasRef} className="w-full h-full block" />
             <div className="absolute top-2.5 left-3 text-[11px] font-mono text-slate-500 dark:text-slate-400 pointer-events-none">
-              Crash Threshold: {gLimit.toFixed(1)}g
+              Crash Threshold: {gLimit.toFixed(1)}g (Gravity Removed)
             </div>
           </div>
 
           {/* 3-Signal Crash Fusion Evaluation */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-1">
             <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">1. Impact Spike</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                1. Impact &amp; Free-Fall
+              </div>
               <div className="mt-1 text-xs text-slate-600 dark:text-slate-400">
                 Peak {lastEvaluation.impactPeakG.toFixed(1)}g (limit ≥ {gLimit.toFixed(1)}g)
               </div>
               <div className="mt-1.5 text-xs font-medium text-slate-900 dark:text-white">
-                {lastEvaluation.impactDetected ? 'Triggered' : 'Below Threshold'}
+                {lastEvaluation.phoneLikelyDropped
+                  ? 'Free-Fall Drop Suspected'
+                  : lastEvaluation.impactDetected
+                  ? 'Triggered'
+                  : 'Below Threshold'}
               </div>
             </div>
 
             <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">2. Sharp Speed Drop</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                2. Sharp Speed Drop
+              </div>
               <div className="mt-1 text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
-                {Math.round(lastEvaluation.preImpactSpeedKmh)} → {Math.round(lastEvaluation.postImpactSpeedKmh)} km/h
+                {lastEvaluation.preImpactSpeedKmh !== null &&
+                lastEvaluation.postImpactSpeedKmh !== null
+                  ? `${Math.round(lastEvaluation.preImpactSpeedKmh)} → ${Math.round(lastEvaluation.postImpactSpeedKmh)} km/h`
+                  : 'GPS speed N/A'}
               </div>
               <div className="mt-1.5 text-xs font-medium text-slate-900 dark:text-white">
-                {lastEvaluation.sharpSpeedDrop ? 'Deceleration Confirmed' : 'Speed Sustained'}
+                {lastEvaluation.sharpSpeedDrop ? 'Deceleration Confirmed' : 'Speed Sustained / N/A'}
               </div>
             </div>
 
             <div className="p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">3. Tilt &amp; Stillness</div>
+              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                3. Tilt &amp; Stillness
+              </div>
               <div className="mt-1 text-xs text-slate-600 dark:text-slate-400 font-mono tabular-nums">
                 Roll {Math.round(Math.abs(lastEvaluation.rollAngleDeg))}°
               </div>
@@ -684,13 +949,18 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
           </div>
         </section>
 
-        {/* Safe Testing Mode Simulator + Android Background Notice */}
+        {/* Safe TEST MODE Simulator + Foreground Service Notice */}
         <section className="lg:col-span-5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 flex flex-col justify-between gap-5">
           <div>
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">Safe Bench Testing Mode</div>
-            <h2 className="mt-1 text-base font-bold text-slate-900 dark:text-white">Simulate Crashes &amp; False Alarms</h2>
+            <div className="flex items-center gap-1.5 text-xs font-bold text-amber-700 dark:text-amber-400">
+              <FlaskConical className="w-3.5 h-3.5" />
+              <span>TEST MODE · Safe Simulation (Never sends real SMS or calls)</span>
+            </div>
+            <h2 className="mt-1 text-base font-bold text-slate-900 dark:text-white">
+              Simulate Crashes &amp; Phone Drops
+            </h2>
             <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Test sensor logic safely without driving or real crashes. 112 auto-dialing remains locked unless you explicitly unlock emergency dialing.
+              Test Stage A–D crash logic and watch corroboration safely. Simulated triggers never call <code className="font-mono">/api/sos</code> or open real emergency calls.
             </p>
 
             <div className="mt-4 space-y-2.5">
@@ -700,8 +970,12 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-950 border border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-100 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
               >
                 <div>
-                  <div className="text-sm font-semibold">Simulate Car Impact (6.2g + Stop)</div>
-                  <div className="text-xs text-red-700 dark:text-red-300">78 → 0 km/h sudden deceleration · Launches 12s countdown</div>
+                  <div className="text-sm font-semibold">
+                    TEST MODE: Simulate Car Impact (6.2g + Stop)
+                  </div>
+                  <div className="text-xs text-red-700 dark:text-red-300">
+                    78 → 0 km/h deceleration · Evaluates phone + watch matrix
+                  </div>
                 </div>
                 <Zap className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
               </button>
@@ -712,30 +986,56 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-red-50 dark:bg-red-950/50 hover:bg-red-100 dark:hover:bg-red-950 border border-red-200 dark:border-red-900/60 text-red-900 dark:text-red-100 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
               >
                 <div>
-                  <div className="text-sm font-semibold">Simulate Bike Fall (4.8g + 74° Roll)</div>
-                  <div className="text-xs text-red-700 dark:text-red-300">Impact + lateral lean fall detection · Launches 12s countdown</div>
+                  <div className="text-sm font-semibold">
+                    TEST MODE: Simulate Bike Fall (4.8g + 74° Roll)
+                  </div>
+                  <div className="text-xs text-red-700 dark:text-red-300">
+                    Impact + lateral lean detection · No real SMS/calls
+                  </div>
                 </div>
                 <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0" />
               </button>
 
               <button
                 type="button"
-                onClick={simulateFalseAlarmBump}
+                onClick={simulatePhoneDropTest}
                 className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-950 border border-amber-200 dark:border-amber-900/60 text-amber-950 dark:text-amber-100 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
               >
                 <div>
-                  <div className="text-sm font-semibold">Test Speed Bump / Phone Drop (2.6g)</div>
-                  <div className="text-xs text-amber-800 dark:text-amber-300">Tests false-alarm filter without triggering SOS</div>
+                  <div className="text-sm font-semibold">
+                    TEST MODE: Simulate Phone Drop (Free-Fall + 4.4g)
+                  </div>
+                  <div className="text-xs text-amber-800 dark:text-amber-300">
+                    220ms &lt;0.3g free-fall · Opens 20s &ldquo;Did your phone fall?&rdquo; check
+                  </div>
                 </div>
-                <ShieldCheck className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                <Smartphone className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+              </button>
+
+              <button
+                type="button"
+                onClick={simulateFalseAlarmBump}
+                className="w-full min-h-[48px] px-4 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 text-left transition-colors flex items-center justify-between gap-3 cursor-pointer"
+              >
+                <div>
+                  <div className="text-sm font-semibold">
+                    TEST MODE: Speed Bump Jolt (2.6g Sustained Speed)
+                  </div>
+                  <div className="text-xs text-slate-600 dark:text-slate-400">
+                    Tests transient-jolt filter without opening SOS
+                  </div>
+                </div>
+                <ShieldCheck className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
               </button>
             </div>
           </div>
 
           <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
-            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">Android Foreground Service Preview</div>
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Android Foreground Service Preview
+            </div>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Native Android builds require a persistent notification while monitoring in the background:
+              {MEDICAL_SAFETY_DISCLAIMER}
             </p>
             <div className="mt-2.5 p-3 rounded-xl bg-slate-900 dark:bg-slate-950 border border-slate-800 text-slate-100 text-xs">
               <div className="flex items-center justify-between">
@@ -747,7 +1047,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
               <div className="mt-1 text-slate-300">
                 {drivingMode
                   ? `Auto-watching accelerometer, gyro & GPS (${vehicleMode === 'bike' ? 'Bike' : 'Car'} mode).`
-                  : 'Waiting for car Bluetooth or manual start.'}
+                  : 'Waiting for emergency contact & manual/Bluetooth start.'}
               </div>
             </div>
           </div>
@@ -758,8 +1058,12 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6">
         <div className="flex items-center justify-between gap-4 mb-4">
           <div>
-            <h2 className="text-base font-bold text-slate-900 dark:text-white">Recent Sensor &amp; Alert Events</h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">Tracks triggered countdowns, cancelled false alarms, and filtered jolts.</p>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white">
+              Recent Sensor &amp; Alert Events
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Tracks crash decisions (CONFIRMED / CRITICAL / PHONE_ONLY / UNKNOWN), follow-ups, and filtered jolts.
+            </p>
           </div>
           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
             {alertLogs.length} {alertLogs.length === 1 ? 'event' : 'events'}
@@ -768,7 +1072,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
 
         {alertLogs.length === 0 ? (
           <div className="py-8 text-center border border-dashed border-slate-200 dark:border-slate-700 rounded-xl text-sm text-slate-500 dark:text-slate-400">
-            No simulated or real events logged yet. Run a test impact or speed bump simulation above to inspect detector behavior.
+            No simulated or real events logged yet. Run a test scenario above to inspect detector behavior.
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -778,6 +1082,7 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                   <th className="py-2.5 pr-4 font-medium">Time</th>
                   <th className="py-2.5 pr-4 font-medium">Trigger</th>
                   <th className="py-2.5 pr-4 font-medium">Outcome</th>
+                  <th className="py-2.5 pr-4 font-medium">Matrix / HR</th>
                   <th className="py-2.5 pr-4 font-medium">Details</th>
                   <th className="py-2.5 font-medium text-right">Coordinates</th>
                 </tr>
@@ -796,15 +1101,24 @@ export const DriveMonitorView: React.FC<DriveMonitorViewProps> = ({
                         className={`text-xs font-semibold ${
                           log.outcome === 'Dispatched'
                             ? 'text-red-700 dark:text-red-400'
-                            : log.outcome === 'Cancelled by User'
+                            : log.outcome === 'Cancelled by User' ||
+                              log.outcome === 'Safe Follow-Up Sent'
                             ? 'text-emerald-700 dark:text-emerald-400'
+                            : log.outcome === 'Simulated'
+                            ? 'text-sky-700 dark:text-sky-400'
                             : 'text-amber-700 dark:text-amber-400'
                         }`}
                       >
                         {log.outcome}
                       </span>
                     </td>
-                    <td className="py-2.5 pr-4 text-xs text-slate-600 dark:text-slate-300 max-w-md">{log.summary}</td>
+                    <td className="py-2.5 pr-4 font-mono text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                      {log.decisionLabel || '—'}
+                      {typeof log.lastHeartRate === 'number' ? ` · ${log.lastHeartRate} bpm` : ''}
+                    </td>
+                    <td className="py-2.5 pr-4 text-xs text-slate-600 dark:text-slate-300 max-w-md">
+                      {log.summary}
+                    </td>
                     <td className="py-2.5 font-mono text-xs tabular-nums text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
                       {log.coordinates.lat.toFixed(4)}, {log.coordinates.lng.toFixed(4)}
                     </td>

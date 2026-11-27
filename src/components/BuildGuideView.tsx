@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { Check, Copy, Cpu, Printer, ShieldAlert, Smartphone } from 'lucide-react';
+import { COUNTDOWN_SECONDS, MEDICAL_SAFETY_DISCLAIMER } from '../constants/safety';
 import { BuildChecklistState } from '../types/safety';
 
 interface BuildGuideViewProps {
@@ -192,7 +193,7 @@ export const BuildGuideView: React.FC<BuildGuideViewProps> = ({ checklist, onTog
             { step: '1. Driving Mode', detail: 'Starts automatically via car Bluetooth + motion, or manual toggle.' },
             { step: '2. Sensor Watch', detail: 'Reads accelerometer, gyroscope, and GPS speed automatically.' },
             { step: '3. Crash Fusion', detail: 'Combines impact spike, sharp speed drop, and bike tilt/fall.' },
-            { step: '4. 12s Countdown', detail: 'Vibrates and sounds alarm; tap "I\'m OK" to cancel false alarm.' },
+            { step: `4. ${COUNTDOWN_SECONDS}s Countdown`, detail: 'Vibrates and sounds alarm; tap "I\'m OK" to cancel false alarm.' },
             { step: '5. Sequential Alert', detail: 'Locks GPS, opens SMS location draft, initiates call/112, shows hospitals.' },
           ].map((item) => (
             <div key={item.step} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800">
@@ -316,7 +317,7 @@ export const BuildGuideView: React.FC<BuildGuideViewProps> = ({ checklist, onTog
               <strong className="text-slate-900 dark:text-white">Privacy Policy:</strong> Publish a clear policy covering GPS location, sensor telemetry, and saved contacts.
             </li>
             <li>
-              <strong className="text-slate-900 dark:text-white">Safety Disclaimer:</strong> State clearly that this app does not replace built-in Android crash detection or official 112 services.
+              <strong className="text-slate-900 dark:text-white">Safety Disclaimer:</strong> {MEDICAL_SAFETY_DISCLAIMER} Does not replace official 112 services.
             </li>
           </ul>
         </section>

@@ -15,6 +15,7 @@ const KEYS = {
   logs: 'roadguard_alert_logs_v1',
   checklist: 'roadguard_build_checklist_v1',
   theme: 'roadguard_theme_v1',
+  onboardingDone: 'roadguard_onboarding_done_v1',
 };
 
 const VALID_BLOOD_GROUPS: ReadonlySet<MedicalProfile['bloodGroup']> = new Set([
@@ -28,25 +29,6 @@ const VALID_BLOOD_GROUPS: ReadonlySet<MedicalProfile['bloodGroup']> = new Set([
   'AB-',
   'Unknown',
 ]);
-
-export const DEFAULT_CONTACTS: EmergencyContact[] = [
-  {
-    id: 'contact-1',
-    name: 'Aarav Sharma',
-    relation: 'Brother',
-    phone: '+91 98765 43210',
-    smsEnabled: true,
-    isPrimary: true,
-  },
-  {
-    id: 'contact-2',
-    name: 'Meera Nair',
-    relation: 'Spouse',
-    phone: '+91 98111 22334',
-    smsEnabled: true,
-    isPrimary: false,
-  },
-];
 
 export const DEFAULT_CUSTOM_NUMBERS: CustomEmergencyNumber[] = [
   {
@@ -75,14 +57,14 @@ export const DEFAULT_CUSTOM_NUMBERS: CustomEmergencyNumber[] = [
   },
 ];
 
-export const DEFAULT_MEDICAL_PROFILE: MedicalProfile = {
-  fullName: 'Rohan Kulkarni',
-  bloodGroup: 'O+',
-  allergies: 'Penicillin',
-  medications: 'None',
-  conditions: 'None',
-  organDonor: true,
-  emergencyNotes: 'Call primary contact first if unresponsive.',
+export const EMPTY_MEDICAL_PROFILE: MedicalProfile = {
+  fullName: '',
+  bloodGroup: 'Unknown',
+  allergies: '',
+  medications: '',
+  conditions: '',
+  organDonor: false,
+  emergencyNotes: '',
 };
 
 export function loadThemePreference(): ThemePreference {
@@ -106,12 +88,28 @@ export function saveThemePreference(theme: ThemePreference): void {
   }
 }
 
+export function loadOnboardingDone(): boolean {
+  try {
+    return localStorage.getItem(KEYS.onboardingDone) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function saveOnboardingDone(done: boolean): void {
+  try {
+    localStorage.setItem(KEYS.onboardingDone, done ? 'true' : 'false');
+  } catch {
+    // Ignore
+  }
+}
+
 export function loadContacts(): EmergencyContact[] {
   try {
     const raw = localStorage.getItem(KEYS.contacts);
-    if (!raw) return DEFAULT_CONTACTS;
+    if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return DEFAULT_CONTACTS;
+    if (!Array.isArray(parsed)) return [];
     const sanitized: EmergencyContact[] = [];
     for (const item of parsed) {
       if (!item || typeof item !== 'object') continue;
@@ -128,9 +126,9 @@ export function loadContacts(): EmergencyContact[] {
         isPrimary: Boolean(obj.isPrimary),
       });
     }
-    return sanitized.length > 0 ? sanitized : DEFAULT_CONTACTS;
+    return sanitized;
   } catch {
-    return DEFAULT_CONTACTS;
+    return [];
   }
 }
 
@@ -176,31 +174,43 @@ export function saveCustomNumbers(numbers: CustomEmergencyNumber[]): void {
   }
 }
 
+/**
+ * Medical profile stays strictly on-device in browser localStorage and is never persisted on the server.
+ */
 export function loadMedicalProfile(): MedicalProfile {
   try {
     const raw = localStorage.getItem(KEYS.medical);
-    if (!raw) return DEFAULT_MEDICAL_PROFILE;
+    if (!raw) return EMPTY_MEDICAL_PROFILE;
     const obj = JSON.parse(raw) as Partial<MedicalProfile>;
-    if (!obj || typeof obj !== 'object') return DEFAULT_MEDICAL_PROFILE;
+    if (!obj || typeof obj !== 'object') return EMPTY_MEDICAL_PROFILE;
     return {
-      fullName: sanitizePlainText(obj.fullName, 80) || DEFAULT_MEDICAL_PROFILE.fullName,
+      fullName: sanitizePlainText(obj.fullName, 80),
       bloodGroup: VALID_BLOOD_GROUPS.has(obj.bloodGroup as MedicalProfile['bloodGroup'])
         ? (obj.bloodGroup as MedicalProfile['bloodGroup'])
-        : DEFAULT_MEDICAL_PROFILE.bloodGroup,
+        : 'Unknown',
       allergies: sanitizePlainText(obj.allergies, 120),
       medications: sanitizePlainText(obj.medications, 120),
       conditions: sanitizePlainText(obj.conditions, 120),
-      organDonor: typeof obj.organDonor === 'boolean' ? obj.organDonor : DEFAULT_MEDICAL_PROFILE.organDonor,
+      organDonor: Boolean(obj.organDonor),
       emergencyNotes: sanitizePlainText(obj.emergencyNotes, 240),
     };
   } catch {
-    return DEFAULT_MEDICAL_PROFILE;
+    return EMPTY_MEDICAL_PROFILE;
   }
 }
 
 export function saveMedicalProfile(profile: MedicalProfile): void {
   try {
-    localStorage.setItem(KEYS.medical, JSON.stringify(profile));
+    const sanitized: MedicalProfile = {
+      fullName: sanitizePlainText(profile.fullName, 80),
+      bloodGroup: VALID_BLOOD_GROUPS.has(profile.bloodGroup) ? profile.bloodGroup : 'Unknown',
+      allergies: sanitizePlainText(profile.allergies, 120),
+      medications: sanitizePlainText(profile.medications, 120),
+      conditions: sanitizePlainText(profile.conditions, 120),
+      organDonor: Boolean(profile.organDonor),
+      emergencyNotes: sanitizePlainText(profile.emergencyNotes, 240),
+    };
+    localStorage.setItem(KEYS.medical, JSON.stringify(sanitized));
   } catch {
     // Ignore storage quota errors
   }

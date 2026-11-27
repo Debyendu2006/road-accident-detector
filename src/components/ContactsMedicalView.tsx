@@ -11,6 +11,7 @@ import {
   Trash2,
   UserPlus,
 } from 'lucide-react';
+import { COUNTDOWN_SECONDS, MEDICAL_SAFETY_DISCLAIMER } from '../constants/safety';
 import {
   CustomEmergencyNumber,
   EmergencyContact,
@@ -172,7 +173,7 @@ export const ContactsMedicalView: React.FC<ContactsMedicalViewProps> = ({
               Emergency Contacts
             </h1>
             <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-              Contacts enabled for SMS receive your live Google Maps coordinates and blood group when the 12-second countdown expires.
+              Contacts enabled for SMS receive your live Google Maps coordinates and blood group when the {COUNTDOWN_SECONDS}-second countdown expires.
             </p>
           </div>
 
@@ -560,7 +561,7 @@ export const ContactsMedicalView: React.FC<ContactsMedicalViewProps> = ({
               Phone &amp; Privacy Safeguards Enabled
             </div>
             <p>
-              Contacts and medical data remain strictly on your device, phone numbers block hidden dial-code characters (<code className="font-mono">*</code> / <code className="font-mono">#</code>), and all external map links require verified HTTPS URLs.
+              Contacts and medical data remain strictly on your device, phone numbers block hidden dial-code characters (<code className="font-mono">*</code> / <code className="font-mono">#</code>), and all external map links require verified HTTPS URLs. {MEDICAL_SAFETY_DISCLAIMER}
             </p>
           </div>
         </section>

@@ -1,6 +1,6 @@
 {
   "name": "RoadGuard SOS",
-  "description": "Automated crash detection, 30-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders.",
+  "description": "Automated crash detection, 12-second emergency countdown, medical ID, SMS location alerts, and nearby hospital finder for drivers and riders.",
   "requestFramePermissions": [
     "geolocation"
   ],
